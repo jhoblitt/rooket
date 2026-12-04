@@ -3,7 +3,7 @@
   "private": true,
   "description": "Release tooling only: semantic-release cuts rooket's version tags (.releaserc.yml). Nothing is published to npm.",
   "engines": {
-    "node": "24"
+    "node": "26"
   },
   "devDependencies": {
     "@semantic-release/commit-analyzer": "13.0.1",
