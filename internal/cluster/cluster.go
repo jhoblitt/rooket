@@ -280,6 +280,8 @@ func Nodes(w io.Writer, clusterName string) ([]string, error) {
 }
 
 // PrepareNodes readies every node for Rook OSD provisioning:
+//   - lifts the node container's own pids cgroup limit (see nodePidsLimit),
+//     which is the ceiling every pod on the node shares,
 //   - remounts /sys read-write (kind mounts it read-only, but ceph-volume and
 //     kernel RBD mapping must write it),
 //   - raises systemd DefaultTasksMax so a pod's thread pool (notably rgw's) is
@@ -322,10 +324,61 @@ func PrepareNodes(w io.Writer, eng engine.Engine, clusterName string, ownDevsByN
 	}
 
 	return forEachNode(w, nodes, func(node string, out *bytes.Buffer) []error {
+		// Before the script: the container's pids limit is the ceiling the
+		// script's DefaultTasksMax drop-in raises a pod's share of.
+		raiseNodePidsLimit(eng, out, node)
 		keep := append([]string(nil), ownDevsByNode[node]...)
 		sort.Strings(keep)
 		return runNodeScript(eng, out, node, nodePrepScript(keep))
 	})
+}
+
+// nodePidsLimit is the pids cgroup limit rooket sets on every node container,
+// as the `--pids-limit` value both engines take: -1, unlimited.
+//
+// podman defaults a container to 2048 pids (podman-run(1): "The default is 2048
+// on systems that support 'pids' cgroup controller"), which is below what a
+// Rook cluster of any size asks of a node. One radosgw daemon was measured at
+// ~638 pids — 512 of them its io_context_pool threads, from ceph's
+// rgw_thread_pool_size default of 512 — so a CephObjectStore with
+// gateway.instances: 3 alone exceeds the cap: all three gateways abort ~3s in
+// with SIGABRT out of pthread_create's EAGAIN inside the noexcept
+// io_context_pool::start(). Worse, the node-wide fork failure then reaches the
+// operator too, whose log fills with "fork/exec /usr/bin/ceph: resource
+// temporarily unavailable" and which stops reconciling stores at all. A
+// faithful multi-store cluster settles around 4034 pids per node.
+//
+// Unlimited rather than a generous finite number, for three reasons. docker
+// sets no pids limit of its own (dockerd carries no such default and its
+// `--pids-limit` defaults to 0), so a finite value would TIGHTEN the engine
+// that works today in order to fix the engine that does not; unlimited is the
+// one value that makes both engines behave alike. The node already runs
+// privileged with the host's /lib/modules and its OSD block devices, and its
+// systemd already runs at DefaultTasksMax=infinity, so a pids cap is no
+// containment boundary rooket relies on. And a finite number is a number to
+// re-tune every time a test shape grows a daemon, on disposable nodes where
+// nothing is gained by getting it right.
+//
+// kind's cluster config (kind.x-k8s.io/v1alpha4) has no pids knob, so this
+// cannot ride along in the config template and has to be an engine call
+// against the node containers after the cluster exists.
+const nodePidsLimit = "-1"
+
+// raiseNodePidsLimit lifts one node container's pids limit to nodePidsLimit.
+// Both engines spell it `update --pids-limit`.
+//
+// Best-effort: an engine that refuses the update warns and prep continues. A
+// cluster that came up is more useful than a failed bring-up, and only a
+// workload big enough to reach the limit is affected — so what carrying on
+// costs is a cluster good for everything short of a multi-gateway object
+// store, with this warning in its log to explain the abort if one is created.
+func raiseNodePidsLimit(eng engine.Engine, out io.Writer, node string) {
+	if err := run.CmdTo(out, eng.String(), "update", "--pids-limit", nodePidsLimit, node); err != nil {
+		run.Fprintf(out, "warning: could not raise the pids limit on node %s (%v); "+
+			"a CephObjectStore with several gateways may fail to start on it\n", node, err)
+		return
+	}
+	run.Fprintf(out, "pids limit lifted on node %s\n", node)
 }
 
 // runNodeScript executes a marker-protocol script inside a node and converts
@@ -461,10 +514,11 @@ func rbdAllowlist() string {
 // defaults to 512, plus RADOS/messenger threads) then dies at startup with
 // "Resource temporarily unavailable" when pthread_create hits 307. Writing
 // the drop-in during node prep — before the Rook cluster is deployed — lets
-// every pod scope inherit the raised default; the node container's own 2048
-// pids cap remains the real ceiling. The 90- prefix keeps a stock kind-image
-// drop-in from lexicographically overriding it, and the post-reload check
-// fails loudly if something did. Guarded so warm reruns skip the reload.
+// every pod scope inherit the raised default. The container's own pids limit
+// is the ceiling above it, raised by raiseNodePidsLimit before this script
+// runs. The 90- prefix keeps a stock kind-image drop-in from
+// lexicographically overriding it, and the post-reload check fails loudly if
+// something did. Guarded so warm reruns skip the reload.
 //
 // After the mask, rbdNodeScript pre-creates the krbd device nodes. UNLIKE the
 // rest of this script, that step is best-effort and never sets rc or emits a

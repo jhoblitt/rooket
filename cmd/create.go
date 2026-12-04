@@ -41,16 +41,17 @@ var createCmd = &cobra.Command{
      resolved in step 1. If not, that cluster CANNOT be resumed and is
      deleted and recreated, which wipes its OSD disks; every other unusable
      state is reported so you can decide.
-  3. Prepare every node: remount /sys read-write, raise systemd's
-     DefaultTasksMax so a pod's thread pool (notably rgw's) is not capped at
-     a node-derived default, and install lvm2 and cryptsetup, which Rook
-     needs to provision LVM-backed and encrypted OSDs. Then prune the node's
-     /dev to an allowlist plus its own OSD disks, so neither the node nor its
-     pods can open the host's disks and hardware or another worker's disk,
-     and Rook adopts no other node's disk as an OSD. Last, pre-create
-     /dev/rbdN device nodes (best effort) for ceph-csi to mount RBD volumes
-     through: the kernel creates them only in the host's /dev, which a node
-     does not see.
+  3. Prepare every node: lift the node container's pids limit, which podman
+     caps at 2048 — below what a handful of rgw gateways need — remount /sys
+     read-write, raise systemd's DefaultTasksMax so a pod's thread pool
+     (notably rgw's) is not capped at a node-derived default, and install
+     lvm2 and cryptsetup, which Rook needs to provision LVM-backed and
+     encrypted OSDs. Then prune the node's /dev to an allowlist plus its own
+     OSD disks, so neither the node nor its pods can open the host's disks
+     and hardware or another worker's disk, and Rook adopts no other node's
+     disk as an OSD. Last, pre-create /dev/rbdN device nodes (best effort)
+     for ceph-csi to mount RBD volumes through: the kernel creates them only
+     in the host's /dev, which a node does not see.
   4. Start a local OCI registry container (zot, the same image as the shared
      cache) joined to the kind network, bound to localhost:<registry-port> on
      the host. The registry must be created after the cluster so that the

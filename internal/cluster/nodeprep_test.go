@@ -111,6 +111,91 @@ func TestNodePrepScriptRBD(t *testing.T) {
 	}
 }
 
+// stubEngine puts a stub container engine and a stub kind on PATH and returns
+// the path of the file both log every invocation to. The engine answers an
+// `exec` with the marker runNodeScript waits for, so node prep runs to
+// completion without a container; its `update` exits updateRC, which is how an
+// engine that refuses the pids-limit raise is reproduced.
+func stubEngine(t *testing.T, eng engine.Engine, nodes []string, updateRC int) string {
+	t.Helper()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "calls")
+	write := func(name, body string) {
+		t.Helper()
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"%s $*\" >> %q\n%s\nexit 0\n", name, logPath, body)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(eng.String(), fmt.Sprintf("case \"$1\" in\nupdate) exit %d ;;\nexec) echo ROOKET_DONE ;;\nesac", updateRC))
+	write("kind", fmt.Sprintf("case \"$*\" in\n\"get nodes --name \"*) printf '%%s\\n' %s ;;\nesac", strings.Join(nodes, " ")))
+	t.Setenv("PATH", dir)
+	return logPath
+}
+
+// engineCalls returns everything the stubs logged.
+func engineCalls(t *testing.T, logPath string) string {
+	t.Helper()
+	b, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read the stub engine's call log: %v", err)
+	}
+	return string(b)
+}
+
+// Every node container's pids limit must be lifted, under either engine and
+// before the prep script runs in it: podman's default 2048 is below what a
+// handful of rgw gateways ask of the node (see nodePidsLimit).
+func TestPrepareNodesLiftsThePidsLimit(t *testing.T) {
+	nodes := []string{"rook-control-plane", "rook-worker"}
+	for _, eng := range []engine.Engine{engine.Podman, engine.Docker} {
+		t.Run(eng.String(), func(t *testing.T) {
+			logPath := stubEngine(t, eng, nodes, 0)
+
+			var out bytes.Buffer
+			if err := PrepareNodes(&out, eng, "rook",
+				map[string][]string{"rook-worker": {"/dev/sdb"}}); err != nil {
+				t.Fatalf("PrepareNodes: %v\n%s", err, out.String())
+			}
+
+			calls := engineCalls(t, logPath)
+			for _, node := range nodes {
+				update := fmt.Sprintf("%s update --pids-limit %s %s", eng, nodePidsLimit, node)
+				prep := fmt.Sprintf("%s exec -i %s", eng, node)
+				ui, pi := strings.Index(calls, update), strings.Index(calls, prep)
+				if ui < 0 {
+					t.Errorf("want call %q, got:\n%s", update, calls)
+				}
+				if pi < 0 {
+					t.Errorf("want call %q, got:\n%s", prep, calls)
+				}
+				if ui >= 0 && pi >= 0 && ui > pi {
+					t.Errorf("the pids limit must be lifted before the prep script runs on %s:\n%s", node, calls)
+				}
+			}
+		})
+	}
+}
+
+// An engine that refuses the update must cost a warning, not the cluster: the
+// limit binds only a workload big enough to reach it, so a node left at the
+// engine's default is still worth preparing and deploying onto.
+func TestPrepareNodesSurvivesARefusedPidsLimit(t *testing.T) {
+	logPath := stubEngine(t, engine.Podman, []string{"rook-worker"}, 1)
+
+	var out bytes.Buffer
+	if err := PrepareNodes(&out, engine.Podman, "rook", nil); err != nil {
+		t.Fatalf("a refused pids-limit raise must not fail node prep: %v\n%s", err, out.String())
+	}
+
+	if !strings.Contains(out.String(), "warning: could not raise the pids limit on node rook-worker") {
+		t.Errorf("a refused raise must be reported, got:\n%s", out.String())
+	}
+	if prep := "podman exec -i rook-worker"; !strings.Contains(engineCalls(t, logPath), prep) {
+		t.Errorf("prep must carry on into the node script, want %q, got:\n%s", prep, engineCalls(t, logPath))
+	}
+}
+
 func TestRegistryScript(t *testing.T) {
 	script := containerdScript("rook-registry", 5001, "", nil)
 	for _, want := range []string{
