@@ -194,10 +194,11 @@ After the kind cluster exists (which also creates the "kind" network), these
 steps share only the cluster and otherwise touch disjoint subsystems, so they
 run as one `runConcurrent` group:
 
-- **prepare nodes** — one script `exec`'d into every node, control plane
-  included: remount `/sys` read-write, raise systemd's `DefaultTasksMax`,
+- **prepare nodes** — per node, control plane included: one engine `update`
+  lifting the node container's pids limit, then one script `exec`'d into the
+  node to remount `/sys` read-write, raise systemd's `DefaultTasksMax`,
   install lvm2 and cryptsetup, prune `/dev` to an allowlist plus the node's
-  own OSD disk(s), then pre-create `/dev/rbd0`–`/dev/rbd255` for krbd (see
+  own OSD disk(s), and pre-create `/dev/rbd0`–`/dev/rbd255` for krbd (see
   [krbd device nodes](krbd-device-nodes.md)). On a fresh node the apt install
   is the long pole here — it goes to the network; a reused node already
   carries both packages and skips it.
