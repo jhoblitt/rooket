@@ -223,6 +223,21 @@ func dig(t *testing.T, v any, path ...any) any {
 // The chart sizes every pool for three hosts, and its object store's data pool
 // is erasure-coded 2+1 across hosts, which no cluster of fewer hosts can place.
 // Helm replaces a list wholesale, so each entry has to come through whole.
+// Rook reads an unset ipFamily as IPv4, and a mon handed an IPv6 pod address
+// under that reading never binds. The key is absent for every other cluster,
+// which TestClusterBase pins by comparing the whole base.
+func TestClusterBaseNamesTheFamilyOfAnIPv6FirstCluster(t *testing.T) {
+	got := ClusterBase(ClusterInput{OperatorNamespace: "rook-ceph", IPv6Primary: true})
+	spec, ok := got["cephClusterSpec"].(map[string]any)
+	if !ok {
+		t.Fatalf("cephClusterSpec = %#v, want the generated spec", got["cephClusterSpec"])
+	}
+	want := map[string]any{"ipFamily": "IPv6"}
+	if !reflect.DeepEqual(spec["network"], want) {
+		t.Errorf("cephClusterSpec.network = %#v, want %#v", spec["network"], want)
+	}
+}
+
 func TestClusterBaseFitsThePoolsOfOneHost(t *testing.T) {
 	defaults := loadChartPools(t)
 	got := ClusterBase(ClusterInput{OperatorNamespace: "rook-ceph", Hosts: 1, ChartDefaults: defaults})

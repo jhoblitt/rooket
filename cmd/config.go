@@ -14,6 +14,7 @@ var (
 	configWorkers      int
 	configRegistryPort int
 	configDiskCount    int
+	configIPFamily     string
 )
 
 var configCmd = &cobra.Command{
@@ -46,6 +47,7 @@ var configCmd = &cobra.Command{
 		cfg := cluster.Config{
 			Name:        configName,
 			Workers:     configWorkers,
+			IPFamily:    cluster.IPFamily(configIPFamily),
 			WorkerDisks: workerDisks,
 		}
 
@@ -65,4 +67,5 @@ func init() {
 	configCmd.Flags().IntVar(&configWorkers, "workers", 3, "number of worker nodes")
 	configCmd.Flags().IntVar(&configRegistryPort, "registry-port", 5001, "host port for the local OCI registry")
 	configCmd.Flags().IntVar(&configDiskCount, "disk-count", 1, "disks per worker (for illustration)")
+	configCmd.Flags().StringVar(&configIPFamily, "ip-family", string(cluster.IPv4), ipFamilyUsage)
 }

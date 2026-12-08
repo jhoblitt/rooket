@@ -494,7 +494,8 @@ func installRookCephCluster(src rookSource, active []profiles.Profile) error {
 			return err
 		}
 	}
-	base, err := clusterBase(src.charts, deployWorkers, nodes)
+	shape, _ := readShape(deployName)
+	base, err := clusterBase(src.charts, deployWorkers, shape.IPFamily.IPv6Primary(), nodes)
 	if err != nil {
 		return err
 	}
@@ -514,10 +515,11 @@ func installRookCephCluster(src rookSource, active []profiles.Profile) error {
 }
 
 // clusterBase builds the rook-ceph-cluster chart's generated layer for a
-// cluster of hosts workers. The chart's own defaults are read from dir, a rook
-// clone or a chart cache entry, because a cluster of few hosts gets the
-// chart's pool lists rewritten, whole, to fit.
-func clusterBase(dir string, hosts int, nodes []values.StorageNode) (map[string]any, error) {
+// cluster of hosts workers, whose pods are IPv6 first when ipv6Primary. The
+// chart's own defaults are read from dir, a rook clone or a chart cache entry,
+// because a cluster of few hosts gets the chart's pool lists rewritten, whole,
+// to fit.
+func clusterBase(dir string, hosts int, ipv6Primary bool, nodes []values.StorageNode) (map[string]any, error) {
 	defaults, err := values.LoadFile(filepath.Join(dir, "deploy", "charts", chartCluster, "values.yaml"))
 	if err != nil {
 		return nil, err
@@ -527,6 +529,7 @@ func clusterBase(dir string, hosts int, nodes []values.StorageNode) (map[string]
 		Nodes:             nodes,
 		Hosts:             hosts,
 		ChartDefaults:     defaults,
+		IPv6Primary:       ipv6Primary,
 	}), nil
 }
 
