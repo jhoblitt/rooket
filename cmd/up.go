@@ -33,6 +33,7 @@ var (
 	upSkipDeploy      bool
 	upForceBuild      bool
 	upNodeImage       string
+	upIPFamily        string
 	upWith            []string
 	upWithOnly        []string
 	upRookVersion     string
@@ -65,19 +66,27 @@ skipped. The version is recorded for the cluster, so later commands use it
 without repeating the flag. Outside a rook clone, name the cluster with
 --name or $ROOKET_NAME.
 
+With --ip-family dual, the cluster's nodes, pods, and Services get an IPv4 and
+an IPv6 address, IPv4 the primary one; dual-ipv6 makes IPv6 primary. Ceph binds
+the primary family alone, and deploy tells Rook when that is IPv6. Having Ceph
+bind both is the CephCluster's network.dualStack, which the dual-stack profile
+sets.
+
 Re-running up against an existing cluster resumes it, starting its nodes again
-if a reboot stopped them. It keeps the worker count, disks per worker, and IQN
-date the cluster was created with, including across a plain 'rooket down',
-unless --workers, --disk-count, or --iqn-date says otherwise. A stopped cluster
-asked for a different --workers, or whose OSD device paths were renumbered since
-it was created, cannot be resumed and is deleted and rebuilt, which wipes its
-OSD disks (see 'rooket cluster create --help'); a running one is refused rather
-than rebuilt. Any other state it cannot resume — missing nodes, an unreachable
-apiserver, nodes that never come back — is reported for you to decide on.
+if a reboot stopped them. It keeps the worker count, disks per worker, IQN
+date, and IP family the cluster was created with, including across a plain
+'rooket down', unless --workers, --disk-count, --iqn-date, or --ip-family says
+otherwise. A stopped cluster asked for a different --workers or --ip-family, or
+whose OSD device paths were renumbered since it was created, cannot be resumed
+and is deleted and rebuilt, which wipes its OSD disks (see 'rooket cluster
+create --help'); a running one is refused rather than rebuilt. Any other state
+it cannot resume — missing nodes, an unreachable apiserver, nodes that never
+come back — is reported for you to decide on.
 
 Example:
   rooket up --dir ~/github/rook                  # from a rook clone
   rooket up --name rgw-go --rook-version v1.20.7 # released Rook, no clone
+  rooket up --ip-family dual-ipv6                # dual stack, IPv6 primary
 `,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		upStart := time.Now()
@@ -101,6 +110,10 @@ Example:
 		// A cluster brought back up keeps the shape it was created with unless
 		// a flag asks for another.
 		if err := useRecordedShape(name, cmd.Flags().Changed, reshape, &upWorkers, &upDiskCount, &upIQNDate); err != nil {
+			return err
+		}
+		ipFamily, err := useRecordedIPFamily(name, upIPFamily, cmd.Flags().Changed("ip-family"))
+		if err != nil {
 			return err
 		}
 		// Resolve the port for fail-fast flag-conflict checking; the create step
@@ -164,7 +177,7 @@ Example:
 		portExplicit := cmd.Flags().Changed("registry-port")
 		createRun := func(w io.Writer) error {
 			if err := createClusterRun(w, upName, upRegistryPort, portExplicit,
-				upWorkers, upDiskCount, upIQNDate, upPromVersion, upPromRelease, upNodeImage); err != nil {
+				upWorkers, upDiskCount, upIQNDate, upPromVersion, upPromRelease, upNodeImage, ipFamily); err != nil {
 				return fmt.Errorf("cluster create: %w", err)
 			}
 			return nil
@@ -550,6 +563,7 @@ func init() {
 	upCmd.Flags().BoolVar(&upSkipDeploy, "skip-deploy", false, "skip 'deploy'")
 	upCmd.Flags().BoolVar(&upForceBuild, "force-build", false, "run make even when the rook tree is unchanged since the last push")
 	upCmd.Flags().StringVar(&upNodeImage, "node-image", defaultNodeImage, "kindest/node image for the cluster, pre-pulled before create (pin tag@digest for a reproducible Kubernetes version)")
+	upCmd.Flags().StringVar(&upIPFamily, "ip-family", string(cluster.IPv4), ipFamilyRecordedUsage)
 	upCmd.Flags().StringArrayVar(&upWith, "with", nil, "profile to enable, by name or by directory path (./dir), in addition to the configuration home's sticky list (repeatable)")
 	upCmd.Flags().StringArrayVar(&upWithOnly, "with-only", nil, "profile to enable, by name or by directory path (./dir), replacing the configuration home's sticky list (repeatable)")
 	upCmd.Flags().BoolVar(&upWait, "wait", false, "after deploying, wait until the cluster is ready for clients (see 'rooket wait --help')")

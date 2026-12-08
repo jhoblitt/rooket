@@ -141,7 +141,7 @@ func valuesSource(cmd *cobra.Command) (rookSource, error) {
 // an iSCSI session: show runs against a cluster that may not exist, so the
 // image digest and resolved device paths are deliberately absent. The cluster
 // chart is fitted to workers or, when that is 0, to the cluster's recorded
-// count, which is what a deploy would use.
+// count, and to its recorded IP family, which is what a deploy would use.
 func showBase(chart string, src rookSource, workers int) (map[string]any, error) {
 	switch chart {
 	case chartOperator:
@@ -155,11 +155,11 @@ func showBase(chart string, src rookSource, workers int) (map[string]any, error)
 	case chartCSI:
 		return values.CSIBase(), nil
 	default:
-		if workers > 0 {
-			return clusterBase(src.charts, workers, nil)
-		}
 		shape, _ := readShape(src.cluster)
-		return clusterBase(src.charts, shape.Workers, nil)
+		if workers == 0 {
+			workers = shape.Workers
+		}
+		return clusterBase(src.charts, workers, shape.IPFamily.IPv6Primary(), nil)
 	}
 }
 

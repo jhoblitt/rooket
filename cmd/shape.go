@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/jhoblitt/rooket/internal/cluster"
 )
 
 // shapeFile names the record, in a cluster's state directory, of the shape the
@@ -21,13 +24,16 @@ const shapeFile = "shape.json"
 
 // clusterShape is what 'rooket cluster create' built a cluster with.
 type clusterShape struct {
-	Workers   int    `json:"workers"`
-	DiskCount int    `json:"diskCount"`
-	IQNDate   string `json:"iqnDate"`
+	Workers   int              `json:"workers"`
+	DiskCount int              `json:"diskCount"`
+	IQNDate   string           `json:"iqnDate"`
+	IPFamily  cluster.IPFamily `json:"ipFamily"`
 }
 
 // readShape returns the shape recorded for a cluster. A cluster created before
-// rooket recorded shapes, or whose record is unreadable, has none.
+// rooket recorded shapes, or whose record is unreadable, has none. A record
+// written before rooket took --ip-family names no family, and reads as the
+// IPv4 every cluster was then.
 func readShape(name string) (clusterShape, bool) {
 	dir, err := stateDirPath(name)
 	if err != nil {
@@ -40,6 +46,9 @@ func readShape(name string) (clusterShape, bool) {
 	var s clusterShape
 	if json.Unmarshal(data, &s) != nil {
 		return clusterShape{}, false
+	}
+	if s.IPFamily == "" {
+		s.IPFamily = cluster.IPv4
 	}
 	return s, true
 }
@@ -74,6 +83,58 @@ func workerCountChanged(name string, workers int) (int, bool) {
 	return rec.Workers, ok && rec.Workers != workers
 }
 
+// ipFamilyChanged reports whether a run asks an existing cluster for a
+// different IP family than it was created with, and the family it has. A
+// cluster with no record was created before rooket took --ip-family, so it is
+// IPv4: unlike a worker count, the family of an unrecorded cluster is known.
+func ipFamilyChanged(name string, family cluster.IPFamily) (cluster.IPFamily, bool) {
+	rec, ok := readShape(name)
+	if !ok {
+		rec.IPFamily = cluster.IPv4
+	}
+	return rec.IPFamily, rec.IPFamily != family
+}
+
+// shapeChange describes how this run's shape differs from the one an existing
+// cluster was created with, in the parts kind fixes when it creates the nodes
+// — the worker count and the IP family — or is "" when it does not differ.
+func shapeChange(name string, workers int, family cluster.IPFamily) string {
+	var parts []string
+	if from, changed := workerCountChanged(name, workers); changed {
+		parts = append(parts, fmt.Sprintf("was created with %d worker(s) and this run asks for %d", from, workers))
+	}
+	if from, changed := ipFamilyChanged(name, family); changed {
+		parts = append(parts, fmt.Sprintf("was created with IP family %s and this run asks for %s", from, family))
+	}
+	return strings.Join(parts, ", and ")
+}
+
+// ipFamilyUsage is the help of --ip-family, and ipFamilyRecordedUsage what the
+// commands that settle it against a cluster's record add.
+const (
+	ipFamilyUsage = "IP families of the cluster's pods and Services: ipv4, dual (IPv4 and IPv6, IPv4 primary), " +
+		"or dual-ipv6 (IPv4 and IPv6, IPv6 primary)"
+	ipFamilyRecordedUsage = ipFamilyUsage + "; unset, an existing cluster's recorded value"
+)
+
+// useRecordedIPFamily settles --ip-family for a command that builds the
+// cluster to its flags: left unset, it takes the family the cluster was
+// created with. explicit reports whether the user passed the flag.
+func useRecordedIPFamily(name, flag string, explicit bool) (cluster.IPFamily, error) {
+	if rec, ok := readShape(name); ok && !explicit {
+		family, err := cluster.ParseIPFamily(string(rec.IPFamily))
+		if err != nil {
+			return "", fmt.Errorf("cluster %q: recorded IP family: %w", name, err)
+		}
+		return family, nil
+	}
+	family, err := cluster.ParseIPFamily(flag)
+	if err != nil {
+		return "", fmt.Errorf("--ip-family: %w", err)
+	}
+	return family, nil
+}
+
 // shapeUse is what a command means by a shape flag the user passed.
 type shapeUse int
 
@@ -89,11 +150,16 @@ const (
 
 // checkShapeFlags refuses a size flag the user set to a value no cluster can
 // have: --workers below minWorkers, a negative --disk-count, or a --disk-size
-// below 1 GiB. A command runs it before it names or locks its cluster, so a
-// refused run leaves nothing behind. An unset flag holds a valid default or
-// takes the cluster's recorded value, and is not checked; nor is a deprecated
-// one, which nothing reads.
+// below 1 GiB; and an --ip-family rooket does not build. A command runs it
+// before it names or locks its cluster, so a refused run leaves nothing
+// behind. An unset flag holds a valid default or takes the cluster's recorded
+// value, and is not checked; nor is a deprecated one, which nothing reads.
 func checkShapeFlags(cmd *cobra.Command, minWorkers int) error {
+	if fl := cmd.Flags().Lookup("ip-family"); fl != nil && fl.Changed {
+		if _, err := cluster.ParseIPFamily(fl.Value.String()); err != nil {
+			return fmt.Errorf("--ip-family: %w", err)
+		}
+	}
 	for _, f := range []struct {
 		name  string
 		floor int

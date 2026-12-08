@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/jhoblitt/rooket/internal/chartcache"
+	"github.com/jhoblitt/rooket/internal/cluster"
 )
 
 // parseWorkersFlags parses args into c's flags, and resets --workers and --dir,
@@ -106,6 +108,55 @@ func TestValuesShowWorkers(t *testing.T) {
 			}
 			if size := blockPoolSize(t, got); size != 1 {
 				t.Errorf("block pool size = %#v, want 1 for one worker", size)
+			}
+		})
+	}
+}
+
+// The generated base follows the cluster's recorded IP family, as a deploy's
+// does: an IPv6-first cluster has its CephCluster told so. The dual-stack
+// profile has Ceph bind both families instead, so it takes that back out.
+func TestValuesShowFollowsTheRecordedIPFamily(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		family  cluster.IPFamily
+		profile string
+		want    any // cephClusterSpec.network; nil for none
+	}{
+		{name: "ipv4 leaves the family to rook", family: cluster.IPv4},
+		{name: "dual leaves the family to rook", family: cluster.DualStack},
+		{
+			name: "dual-ipv6 names IPv6", family: cluster.DualStackIPv6,
+			want: map[string]any{"ipFamily": "IPv6"},
+		},
+		{
+			name: "dual-ipv6 with the dual-stack profile names no single family", family: cluster.DualStackIPv6,
+			profile: "dual-stack", want: map[string]any{"dualStack": true},
+		},
+		{
+			name: "dual with the dual-stack profile", family: cluster.DualStack,
+			profile: "dual-stack", want: map[string]any{"dualStack": true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previewEnv(t)
+			shape := clusterShape{Workers: 3, DiskCount: 1, IQNDate: "2003-01", IPFamily: tc.family}
+			if err := writeShape("preview", shape); err != nil {
+				t.Fatal(err)
+			}
+			if tc.profile != "" {
+				prev := deployWith
+				t.Cleanup(func() { deployWith = prev })
+				deployWith = []string{tc.profile}
+			}
+
+			got := showClusterValues(t, rookCloneWithBlockPool(t))
+			spec, ok := got["cephClusterSpec"].(map[string]any)
+			if !ok {
+				t.Fatalf("cephClusterSpec = %#v, want the generated spec", got["cephClusterSpec"])
+			}
+			if !reflect.DeepEqual(spec["network"], tc.want) {
+				t.Errorf("cephClusterSpec.network = %#v, want %#v", spec["network"], tc.want)
 			}
 		})
 	}

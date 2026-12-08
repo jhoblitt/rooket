@@ -11,6 +11,8 @@
 //     build or edit a checkout skip themselves in that mode.
 //   - The iSCSI OSD block devices already exist ('rooket block setup', which
 //     needs root); the suite runs up/down with --skip-block by default.
+//   - ROOKET_IP_FAMILY, when set, is the --ip-family the cluster is created
+//     with, and so the families its nodes, pods, and Services are checked for.
 //   - The container engine (podman by default, or docker via $ROOKET_ENGINE),
 //     kind, kubectl, helm and a Go toolchain are on PATH.
 //
@@ -39,6 +41,7 @@ var (
 	rookVersion = os.Getenv("ROOKET_ROOK_VERSION")
 	clusterName = envOr("ROOKET_NAME", "rook")
 	workers     = envOr("ROOKET_WORKERS", "3")
+	ipFamily    = os.Getenv("ROOKET_IP_FAMILY") // the cluster's --ip-family; unset, rooket's default
 	skipBlock   = envOr("ROOKET_SKIP_BLOCK", "true") == "true"
 	eng         = envOr("ROOKET_ENGINE", "podman") // engine for the suite's own container/kind calls
 
@@ -63,6 +66,17 @@ func sourceArgs() []string {
 		return []string{"--rook-version", rookVersion}
 	}
 	return []string{"--dir", rookDir}
+}
+
+// ipFamilyArgs asks up for the suite's IP family. Top-level containers run in
+// random order and any of them may be the one whose up creates the cluster, so
+// each container's first up carries it. The later runs of up inside a
+// container pass none, and have to find the cluster's recorded one.
+func ipFamilyArgs() []string {
+	if ipFamily == "" {
+		return nil
+	}
+	return []string{"--ip-family", ipFamily}
 }
 
 // needsClone skips a spec that builds rook or edits its clone, which a run
@@ -110,8 +124,8 @@ var _ = BeforeSuite(func() {
 		Expect(err).NotTo(HaveOccurred(), "build rooket:\n%s", out)
 		rooketBin = bin
 	}
-	GinkgoWriter.Printf("rooket: %s (cluster=%s workers=%s skipBlock=%v rook=%s version=%s)\n",
-		rooketBin, clusterName, workers, skipBlock, rookDir, rookVersion)
+	GinkgoWriter.Printf("rooket: %s (cluster=%s workers=%s ipFamily=%s skipBlock=%v rook=%s version=%s)\n",
+		rooketBin, clusterName, workers, ipFamily, skipBlock, rookDir, rookVersion)
 })
 
 // AfterSuite tears the cluster down best-effort, so a failed spec doesn't leave

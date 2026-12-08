@@ -138,7 +138,7 @@ func blockPoolSize(t *testing.T, base map[string]any) any {
 }
 
 func TestClusterBaseReadsTheChartsPools(t *testing.T) {
-	base, err := clusterBase(rookCloneWithBlockPool(t), 1, nil)
+	base, err := clusterBase(rookCloneWithBlockPool(t), 1, false, nil)
 	if err != nil {
 		t.Fatalf("clusterBase: %v", err)
 	}

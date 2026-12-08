@@ -53,6 +53,9 @@ type ClusterInput struct {
 	// ChartDefaults is the rook-ceph-cluster chart's own values.yaml, whose
 	// pool lists a cluster of fewer than replicaHosts hosts gets rewritten.
 	ChartDefaults map[string]any
+	// IPv6Primary says a pod's primary address, the one Rook has a Ceph daemon
+	// bind, is IPv6.
+	IPv6Primary bool
 }
 
 // replicaHosts is the host count the rook-ceph-cluster chart sizes its mons and
@@ -83,6 +86,11 @@ const replicaHosts = 3
 // the whole host's cpus as its request budget, so one worker has a third of
 // what three have, and there the chart's system-cluster-critical MDS pair and
 // RGW preempt the operator itself.
+//
+// A cluster whose pods are IPv6 first has its CephCluster told so. Rook takes
+// an unset ipFamily for IPv4 and writes the mon's bind address as address:port,
+// which for an IPv6 pod address names no address the mon can bind, so the mon
+// never starts.
 func ClusterBase(in ClusterInput) map[string]any {
 	spec := map[string]any{
 		"mgr": map[string]any{"count": 1},
@@ -97,6 +105,9 @@ func ClusterBase(in ClusterInput) map[string]any {
 			"logcollector": map[string]any{"requests": map[string]any{"cpu": "50m"}},
 			"prepareosd":   map[string]any{"requests": map[string]any{"cpu": "100m"}},
 		},
+	}
+	if in.IPv6Primary {
+		spec["network"] = map[string]any{"ipFamily": "IPv6"}
 	}
 	if len(in.Nodes) > 0 {
 		nodes := make([]any, 0, len(in.Nodes))

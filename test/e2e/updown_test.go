@@ -23,6 +23,7 @@ var _ = Describe("rooket up/down", Ordered, func() {
 	It("brings up a healthy rook-ceph cluster that settles", func() {
 		args := append([]string{"up", "--wait"}, sourceArgs()...)
 		args = append(args, "--workers", workers, "--name", clusterName)
+		args = append(args, ipFamilyArgs()...)
 		if skipBlock {
 			args = append(args, "--skip-block")
 		}
@@ -65,6 +66,36 @@ var _ = Describe("rooket up/down", Ordered, func() {
 					`cmp /tmp/in /tmp/out; rados -p .mgr rm rooket-e2e`)
 			g.Expect(err).NotTo(HaveOccurred(), "RADOS round-trip failed:\n%s", out)
 		}, 2*time.Minute, 15*time.Second).Should(Succeed())
+	})
+
+	It("puts nodes, pods, and Services on the IP families it was asked for", func() {
+		want, err := clusterFamilies(ipFamily)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("giving every node an InternalIP of each family, the primary one first")
+		out, err := kubectlNS("get", "nodes", "-o",
+			`jsonpath={range .items[*]}{.metadata.name}{"\t"}{.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}`)
+		Expect(err).NotTo(HaveOccurred(), "list the nodes' addresses:\n%s", out)
+		lines := nonEmptyLines(out)
+		Expect(lines).To(HaveLen(numWorkers()+1), "expected control-plane + workers:\n%s", out)
+		for _, line := range lines {
+			node, addrs, _ := strings.Cut(line, "\t")
+			Expect(addrFamilies(strings.Fields(addrs))).To(Equal(want),
+				"node %s has InternalIPs %q", node, addrs)
+		}
+
+		By("giving a pod on the pod network an IP of each family, the primary one first")
+		out, err = kubectlNS("get", "pods", "-l", "app=rook-ceph-operator",
+			"-o", "jsonpath={.items[0].status.podIPs[*].ip}")
+		Expect(err).NotTo(HaveOccurred(), "read the operator pod's IPs:\n%s", out)
+		Expect(addrFamilies(strings.Fields(out))).To(Equal(want), "the operator pod has IPs %q", out)
+
+		By("drawing a single-stack Service's cluster IP from the primary family")
+		out, err = runOut(time.Minute, "kubectl", "--context", kubeCtx, "-n", "default",
+			"get", "service", "kubernetes", "-o", "jsonpath={.spec.clusterIPs[*]}")
+		Expect(err).NotTo(HaveOccurred(), "read the kubernetes Service's cluster IPs:\n%s", out)
+		Expect(addrFamilies(strings.Fields(out))).To(Equal(want[:1]),
+			"the kubernetes Service has cluster IPs %q", out)
 	})
 
 	It("serves I/O on a CephFS PVC through CSI", func() {

@@ -3,7 +3,56 @@
 
 package e2e
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
+
+func TestAddrFamilies(t *testing.T) {
+	cases := []struct {
+		name  string
+		addrs []string
+		want  []string
+	}{
+		{"single-stack IPv4", []string{"10.244.1.7"}, []string{"ipv4"}},
+		{"dual stack, IPv4 primary", []string{"10.89.0.40", "fc00:f853:ccd:e793::28"}, []string{"ipv4", "ipv6"}},
+		{"dual stack, IPv6 primary", []string{"fd00:10:244:1::7", "10.244.1.7"}, []string{"ipv6", "ipv4"}},
+		{"no addresses", nil, []string{}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := addrFamilies(c.addrs)
+			if err != nil || !slices.Equal(got, c.want) {
+				t.Errorf("addrFamilies(%q) = (%q, %v), want (%q, nil)", c.addrs, got, err, c.want)
+			}
+		})
+	}
+
+	// kubectl's output when a jsonpath matched nothing, or printed an error
+	// into the stream the spec reads, must not pass for an address list.
+	if got, err := addrFamilies([]string{"10.244.1.7", "<none>"}); err == nil {
+		t.Errorf("addrFamilies with a non-address = (%q, nil), want an error", got)
+	}
+}
+
+func TestClusterFamilies(t *testing.T) {
+	for ipFamily, want := range map[string][]string{
+		"":          {"ipv4"},
+		"ipv4":      {"ipv4"},
+		"dual":      {"ipv4", "ipv6"},
+		"dual-ipv6": {"ipv6", "ipv4"},
+	} {
+		got, err := clusterFamilies(ipFamily)
+		if err != nil || !slices.Equal(got, want) {
+			t.Errorf("clusterFamilies(%q) = (%q, %v), want (%q, nil)", ipFamily, got, err, want)
+		}
+	}
+	// A typo in ROOKET_IP_FAMILY must fail the spec, not have it assert the
+	// default against a cluster rooket refused to build.
+	if got, err := clusterFamilies("dual-stack"); err == nil {
+		t.Errorf("clusterFamilies(dual-stack) = (%q, nil), want an error", got)
+	}
+}
 
 func TestPgsSettledEnough(t *testing.T) {
 	// The exact line that flaked CI: 264/265, one PG peering. Functionally

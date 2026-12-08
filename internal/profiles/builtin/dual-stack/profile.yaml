@@ -1,0 +1,1 @@
+description: Dual stack — Ceph daemons bind IPv4 and IPv6 (network.dualStack), on a cluster created with --ip-family dual or dual-ipv6

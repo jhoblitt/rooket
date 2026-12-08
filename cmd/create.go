@@ -23,6 +23,7 @@ var (
 	createPromCRDsVersion string
 	createPromCRDsRelease string
 	createNodeImage       string
+	createIPFamily        string
 )
 
 var createCmd = &cobra.Command{
@@ -34,10 +35,11 @@ var createCmd = &cobra.Command{
      them — together with /run/udev, which ceph-volume needs to inventory the
      disks, and /dev/disk, whose by-path links Rook pins OSDs to — into each
      worker node via the kind config.
-  2. Create the kind cluster (via the selected engine's kind provider). An
-     existing cluster whose nodes are stopped — the usual state after a host
-     reboot — is started again when this run asks for the worker count it
-     was created with and its OSD device bindings still match the disks
+  2. Create the kind cluster (via the selected engine's kind provider), its
+     pods and Services on the IP families --ip-family names. An existing
+     cluster whose nodes are stopped — the usual state after a host reboot —
+     is started again when this run asks for the worker count and IP family
+     it was created with and its OSD device bindings still match the disks
      resolved in step 1. If not, that cluster CANNOT be resumed and is
      deleted and recreated, which wipes its OSD disks; every other unusable
      state is reported so you can decide.
@@ -87,11 +89,15 @@ Run 'rooket block setup' before 'rooket cluster create' to prepare block devices
 			&createWorkers, &createDiskCount, &createISCSIQNDate); err != nil {
 			return err
 		}
+		ipFamily, err := useRecordedIPFamily(name, createIPFamily, cmd.Flags().Changed("ip-family"))
+		if err != nil {
+			return err
+		}
 
 		createName = name
 		return createClusterRun(os.Stdout, name, createRegistryPort,
 			cmd.Flags().Changed("registry-port"), createWorkers, createDiskCount,
-			createISCSIQNDate, createPromCRDsVersion, createPromCRDsRelease, createNodeImage)
+			createISCSIQNDate, createPromCRDsVersion, createPromCRDsRelease, createNodeImage, ipFamily)
 	},
 }
 
@@ -100,7 +106,7 @@ Run 'rooket block setup' before 'rooket cluster create' to prepare block devices
 // (useCluster's Setenv stays in the cobra wrapper) so a caller can run it
 // concurrently with other phases.
 func createClusterRun(out io.Writer, name string, requestedPort int, portExplicit bool,
-	workers, diskCount int, iqnDate, promVersion, promRelease, nodeImage string) error {
+	workers, diskCount int, iqnDate, promVersion, promRelease, nodeImage string, ipFamily cluster.IPFamily) error {
 	regName := registry.ContainerName(name)
 	port, err := reserveRegistryPort(out, name, regName, requestedPort, portExplicit)
 	if err != nil {
@@ -135,6 +141,7 @@ func createClusterRun(out io.Writer, name string, requestedPort int, portExplici
 	clusterCfg := cluster.Config{
 		Name:        name,
 		Workers:     workers,
+		IPFamily:    ipFamily,
 		NodeImage:   nodeImage,
 		WorkerDisks: workerDisks,
 	}
@@ -154,7 +161,7 @@ func createClusterRun(out io.Writer, name string, requestedPort int, portExplici
 	}
 	usable := false
 	if exists {
-		if usable, err = resumeCluster(out, name, workers, ownDevsByNode); err != nil {
+		if usable, err = resumeCluster(out, name, workers, ipFamily, ownDevsByNode); err != nil {
 			return err
 		}
 	}
@@ -163,7 +170,7 @@ func createClusterRun(out io.Writer, name string, requestedPort int, portExplici
 			return fmt.Errorf("create cluster: %w", err)
 		}
 	}
-	if err := writeShape(name, clusterShape{Workers: workers, DiskCount: diskCount, IQNDate: iqnDate}); err != nil {
+	if err := writeShape(name, clusterShape{Workers: workers, DiskCount: diskCount, IQNDate: iqnDate, IPFamily: ipFamily}); err != nil {
 		return err
 	}
 
@@ -325,9 +332,10 @@ func reserveRegistryPort(out io.Writer, name, regName string, requested int, exp
 // cluster's LUN, or a host disk — inside a privileged container, which is
 // exactly what the per-node /dev mask exists to prevent.
 //
-// A cluster is also kept only at the worker count it was created with. A run
-// asking for another count — told apart from a node gone missing by the
-// recorded shape, not the node set — wants it rebuilt at the new one.
+// A cluster is also kept only at the worker count and IP family it was created
+// with. A run asking for another count — told apart from a node gone missing
+// by the recorded shape, not the node set — or another family wants it rebuilt
+// to the new one: kind fixes both when it creates the nodes.
 //
 // Either one on a STOPPED cluster is recovered by discarding it and building a
 // fresh one to this run's shape; on a cluster whose nodes are not all stopped
@@ -337,7 +345,7 @@ func reserveRegistryPort(out io.Writer, name, regName string, requested int, exp
 // transient engine hiccup or a second rooket run mid-create, and the recovery
 // destroys the user's OSD data. 'rooket cluster delete' is the command that
 // throws a cluster away, and it is the one the error names.
-func resumeCluster(out io.Writer, name string, workers int, ownDevsByNode map[string][]string) (bool, error) {
+func resumeCluster(out io.Writer, name string, workers int, ipFamily cluster.IPFamily, ownDevsByNode map[string][]string) (bool, error) {
 	nodes, err := cluster.Nodes(out, name)
 	if err != nil {
 		return false, fmt.Errorf("list cluster nodes: %w", err)
@@ -350,17 +358,17 @@ func resumeCluster(out io.Writer, name string, workers int, ownDevsByNode map[st
 		return false, fmt.Errorf("inspect cluster %q: %w", name, err)
 	}
 
-	// A --workers other than the recorded count asks for a rebuild at the new
-	// count. The device check below misses that request whenever the nodes
-	// coming or going hold no disks, so the record decides it.
-	if from, changed := workerCountChanged(name, workers); changed {
+	// A --workers or --ip-family other than the recorded one asks for a
+	// rebuild to the new shape. The device check below misses that request
+	// whenever the nodes coming or going hold no disks, and never sees a
+	// family, so the record decides it.
+	if change := shapeChange(name, workers, ipFamily); change != "" {
 		if !cluster.AllExited(states) {
-			return false, fmt.Errorf("cluster %q was created with %d worker(s) and this run asks for %d, "+
+			return false, fmt.Errorf("cluster %q %s, "+
 				"but its nodes are not all stopped (%s), so rooket will not rebuild it on its own; %s",
-				name, from, workers, nodeStates(states), deleteHint(name))
+				name, change, nodeStates(states), deleteHint(name))
 		}
-		run.Fprintf(out, "==> cluster %q was created with %d worker(s) and this run asks for %d; deleting and recreating\n",
-			name, from, workers)
+		run.Fprintf(out, "==> cluster %q %s; deleting and recreating\n", name, change)
 		return false, deleteClusterAndZap(out, name, true)
 	}
 
@@ -446,4 +454,5 @@ func init() {
 	createCmd.Flags().StringVar(&createPromCRDsVersion, "prometheus-operator-crds-version", "29.0.0", "version of the prometheus-operator-crds helm chart to install (exact versions enable the reinstall skip)")
 	createCmd.Flags().StringVar(&createPromCRDsRelease, "prometheus-operator-crds-release", cluster.DefaultPromCRDsRelease, "helm release name for prometheus-operator-crds")
 	createCmd.Flags().StringVar(&createNodeImage, "node-image", defaultNodeImage, "kindest/node image for 'kind create cluster --image' (pin tag@digest for a reproducible Kubernetes version)")
+	createCmd.Flags().StringVar(&createIPFamily, "ip-family", string(cluster.IPv4), ipFamilyRecordedUsage)
 }

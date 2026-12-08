@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -30,12 +31,82 @@ type Disk struct {
 	ContainerPath string
 }
 
+// IPFamily names the IP families a cluster's pods and Services get, and which
+// of them is primary: the family of a pod's status.podIP and of a Service's
+// clusterIP.
+type IPFamily string
+
+const (
+	// IPv4 is single-stack IPv4, what kind builds when its config says nothing.
+	IPv4 IPFamily = "ipv4"
+	// DualStack is IPv4 and IPv6 with IPv4 primary.
+	DualStack IPFamily = "dual"
+	// DualStackIPv6 is IPv4 and IPv6 with IPv6 primary.
+	DualStackIPv6 IPFamily = "dual-ipv6"
+)
+
+// IPFamilies lists every family rooket builds a cluster with, the default
+// first. Single-stack IPv6 is not among them: nothing has needed it.
+var IPFamilies = []IPFamily{IPv4, DualStack, DualStackIPv6}
+
+// ParseIPFamily returns the family s names, refusing one rooket does not
+// build.
+func ParseIPFamily(s string) (IPFamily, error) {
+	if f := IPFamily(s); slices.Contains(IPFamilies, f) {
+		return f, nil
+	}
+	names := make([]string, len(IPFamilies))
+	for i, f := range IPFamilies {
+		names[i] = string(f)
+	}
+	return "", fmt.Errorf("%q is not an IP family rooket builds (%s)", s, strings.Join(names, ", "))
+}
+
+// IPv6Primary reports whether the family's primary one is IPv6.
+func (f IPFamily) IPv6Primary() bool { return f == DualStackIPv6 }
+
+// kindNetworking is the networking block of a kind cluster config.
+type kindNetworking struct {
+	IPFamily string
+	// PodSubnet and ServiceSubnet are set together, or left empty for kind's
+	// defaults.
+	PodSubnet     string
+	ServiceSubnet string
+}
+
+// networking returns the kind config's networking block for the family, nil
+// for IPv4 and the zero value, which need none.
+//
+// kind has one dual-stack ipFamily and reads the primary family off the order
+// of the subnets: the node addresses, and with them the apiserver's advertise
+// address, follow the first Service subnet. Its defaults list IPv4 first, so
+// an IPv6-primary cluster is those same defaults the other way round.
+func (f IPFamily) networking() (*kindNetworking, error) {
+	switch f {
+	case "", IPv4:
+		return nil, nil
+	case DualStack:
+		return &kindNetworking{IPFamily: "dual"}, nil
+	case DualStackIPv6:
+		return &kindNetworking{
+			IPFamily:      "dual",
+			PodSubnet:     "fd00:10:244::/56,10.244.0.0/16",
+			ServiceSubnet: "fd00:10:96::/112,10.96.0.0/16",
+		}, nil
+	}
+	_, err := ParseIPFamily(string(f))
+	return nil, err
+}
+
 // Config holds all parameters needed to create a kind cluster for Rook.
 type Config struct {
 	// Name is the kind cluster name.
 	Name string
 	// Workers is the number of worker nodes.
 	Workers int
+	// IPFamily is the IP families of the cluster's pods and Services; empty
+	// means IPv4.
+	IPFamily IPFamily
 	// NodeImage is the kindest/node image passed to `kind create cluster
 	// --image`. Pinning it (rather than letting kind pick its built-in default)
 	// keeps the Kubernetes version reproducible and lets the caller pre-pull the
@@ -55,6 +126,14 @@ containerdConfigPatches:
 - |-
   [plugins."io.containerd.grpc.v1.cri".registry]
     config_path = "/etc/containerd/certs.d"
+{{- with .Networking}}
+networking:
+  ipFamily: {{.IPFamily}}
+  {{- if .PodSubnet}}
+  podSubnet: "{{.PodSubnet}}"
+  serviceSubnet: "{{.ServiceSubnet}}"
+  {{- end}}
+{{- end}}
 nodes:
 - role: control-plane
 {{- range $i, $w := .Workers}}
@@ -85,7 +164,8 @@ type workerNode struct {
 }
 
 type kindConfigData struct {
-	Workers []workerNode
+	Workers    []workerNode
+	Networking *kindNetworking
 }
 
 // GenerateConfig renders the kind cluster YAML configuration.
@@ -94,7 +174,11 @@ func GenerateConfig(cfg Config) ([]byte, error) {
 	for i := 0; i < cfg.Workers; i++ {
 		workers = append(workers, workerNode{Disks: cfg.WorkerDisks[i]})
 	}
-	data := kindConfigData{Workers: workers}
+	networking, err := cfg.IPFamily.networking()
+	if err != nil {
+		return nil, err
+	}
+	data := kindConfigData{Workers: workers, Networking: networking}
 
 	var buf bytes.Buffer
 	if err := kindConfigTmpl.Execute(&buf, data); err != nil {

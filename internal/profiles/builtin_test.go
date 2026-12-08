@@ -1,6 +1,7 @@
 package profiles
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -95,6 +96,31 @@ func TestHostNetworkProfileSetsNetworkProvider(t *testing.T) {
 	}
 	if network["provider"] != "host" {
 		t.Errorf("cephClusterSpec.network.provider = %#v, want %q", network["provider"], "host")
+	}
+}
+
+// TestDualStackProfileSetsDualStackOnly pins that the dual-stack profile turns
+// on the CephCluster's dualStack, drops the single ipFamily that would name
+// one family beside it, and touches nothing else: it is listed together with
+// host-network, whose network.provider a wider overlay would replace.
+func TestDualStackProfileSetsDualStackOnly(t *testing.T) {
+	p, err := Load(t.TempDir(), "dual-stack")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(p.Templates) != 0 {
+		t.Errorf("p.Templates = %#v, want none", p.Templates)
+	}
+	want := map[string]map[string]any{
+		"rook-ceph-cluster": {
+			"cephClusterSpec": map[string]any{
+				"network": map[string]any{"dualStack": true, "ipFamily": nil},
+			},
+		},
+	}
+	if !reflect.DeepEqual(p.Values, want) {
+		t.Errorf("p.Values = %#v, want %#v", p.Values, want)
 	}
 }
 

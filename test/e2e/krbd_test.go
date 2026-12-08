@@ -17,6 +17,7 @@ var _ = Describe("rooket krbd", Ordered, func() {
 	BeforeAll(func() {
 		args := append([]string{"up"}, sourceArgs()...)
 		args = append(args, "--workers", workers, "--name", clusterName)
+		args = append(args, ipFamilyArgs()...)
 		if skipBlock {
 			args = append(args, "--skip-block")
 		}

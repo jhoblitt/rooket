@@ -7,6 +7,7 @@ package e2e
 
 import (
 	"fmt"
+	"net/netip"
 	"regexp"
 )
 
@@ -64,6 +65,40 @@ func pgsSettledEnough(statOut string) (bool, string) {
 	}
 	return false, fmt.Sprintf("only %d/%d PGs active+clean (tolerate %d short):\n%s",
 		clean, total, pgSettleTolerance(total), statOut)
+}
+
+// clusterFamilies returns the address families, the primary one first, that a
+// cluster created with the given --ip-family puts its nodes and pods on. An
+// empty value is the flag left unset.
+func clusterFamilies(ipFamily string) ([]string, error) {
+	switch ipFamily {
+	case "", "ipv4":
+		return []string{"ipv4"}, nil
+	case "dual":
+		return []string{"ipv4", "ipv6"}, nil
+	case "dual-ipv6":
+		return []string{"ipv6", "ipv4"}, nil
+	}
+	return nil, fmt.Errorf("ROOKET_IP_FAMILY=%q is not an --ip-family this suite knows", ipFamily)
+}
+
+// addrFamilies names the family of each address, in order. Kubernetes lists a
+// node's InternalIPs and a pod's podIPs with the primary family first, so for
+// those the result is the cluster's families as clusterFamilies gives them.
+func addrFamilies(addrs []string) ([]string, error) {
+	families := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		ip, err := netip.ParseAddr(a)
+		if err != nil {
+			return nil, fmt.Errorf("address %q: %w", a, err)
+		}
+		if ip.Is4() {
+			families = append(families, "ipv4")
+		} else {
+			families = append(families, "ipv6")
+		}
+	}
+	return families, nil
 }
 
 // mustAtoi converts a regexp-captured \d+ group; the pattern guarantees digits,

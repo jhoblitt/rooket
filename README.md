@@ -354,6 +354,45 @@ keeps its node's copy of the old build, since the Ceph pods pull
 gets the new build, so a cluster with several workers can end up running
 both.
 
+## Dual-stack clusters
+
+`--ip-family`, on `rooket up` and `rooket cluster create`, sets the IP
+families of the cluster's nodes, pods, and Services:
+
+| `--ip-family` | Families | Primary |
+|---|---|---|
+| `ipv4` (default) | IPv4 | IPv4 |
+| `dual` | IPv4 and IPv6 | IPv4 |
+| `dual-ipv6` | IPv4 and IPv6 | IPv6 |
+
+The primary family is the one a pod's `status.podIP` and a single-stack
+Service's cluster IP are drawn from. Single-stack IPv6 is not offered.
+
+```console
+$ rooket up --ip-family dual-ipv6
+$ rooket k -n rook-ceph get pods \
+    -o 'custom-columns=NAME:.metadata.name,IPS:.status.podIPs[*].ip'
+```
+
+kind fixes the families when it creates the nodes, so they are part of the
+cluster's recorded shape: a later `up` needs no `--ip-family`, one naming
+another family rebuilds a stopped cluster and is refused by a running one, and
+`rooket down` followed by `rooket up --ip-family ...` is how a cluster changes
+family.
+
+Ceph binds the primary family alone. Rook takes that family for IPv4 unless
+the CephCluster says otherwise, so for a `dual-ipv6` cluster the generated
+base sets `cephClusterSpec.network.ipFamily: IPv6`.
+
+To have Ceph bind both families, enable the `dual-stack` profile, which sets
+the CephCluster's `network.dualStack` in place of a single family. As with
+`host-network`, list it in the configuration home's `config.yaml` from the
+first `up` rather than passing `--with` on one run, since a later `up` or
+`deploy` without it would change the network settings of a running cluster.
+Whether such a cluster comes up is Rook's and Ceph's affair: with Rook v1.21.3
+and Ceph v20.2.4 it did on a `dual-ipv6` cluster, and on a `dual` one the OSDs
+never joined.
+
 ## Clusters and state
 
 Each rook clone gets its own cluster. The cluster name is derived from the
@@ -371,10 +410,11 @@ Per-cluster state lives in `~/.local/share/rooket/<name>/`:
 - the cluster's **kubeconfig** — rooket never touches `~/.kube/config`,
 - the local registry's host port (auto-picked from 5001 up, persisted),
 - the shape the cluster was created with (worker count, disks per worker, IQN
-  date). Any of `--workers`, `--disk-count`, and `--iqn-date` you leave unset
-  takes the recorded value. A flag you set that contradicts it is refused by
-  `deploy`, `down`, and `block teardown`, and taken as the new shape by `up`,
-  `cluster create`, and `block setup`,
+  date, IP family). Any of `--workers`, `--disk-count`, `--iqn-date`, and
+  `--ip-family` you leave unset takes the recorded value. A flag you set that
+  contradicts it is refused by `deploy`, `down`, and `block teardown`, and
+  taken as the new shape by `up`, `cluster create`, and `block setup`. Only
+  `up` and `cluster create` take `--ip-family`,
 - the Rook version it deploys, when released, and the configuration directory
   it was given, so later commands need neither flag.
 
@@ -391,7 +431,7 @@ rooket composes the Helm values for each chart from layers, lowest first:
 
 1. the chart's own `values.yaml`
 2. rooket's generated base (image refs when built from a clone, OSD device
-   pinning, dev-host cpu trims)
+   pinning, dev-host cpu trims, the IP family of an IPv6-first cluster)
 3. the configuration home's `values/<chart>.yaml` — sticky; a named
    `--config-dir` when one is recorded, else `<rook clone>/.rooket`
 4. active profiles, in selection order
@@ -429,9 +469,10 @@ $ rooket values profiles fork rgw         # copy a built-in to hack on
 Profiles bundle values overrides with Kubernetes resources the rook charts do
 not template. Built-ins: `rbd` (PVC + pod on the default `ceph-block` class),
 `rgw` (object store user, OBC, s3 client pod), `nfs` (enables the NFS CSI
-driver, a CephNFS server, and a pod mounting an export), and `host-network`
+driver, a CephNFS server, and a pod mounting an export), `host-network`
 (Ceph on the nodes' IPs, for clients on the host; see "Using rooket as a test
-harness").
+harness"), and `dual-stack` (Ceph binding IPv4 and IPv6; see "Dual-stack
+clusters").
 
 ```console
 $ rooket up --with rgw                # sticky list plus rgw
@@ -548,8 +589,11 @@ registry-port reuse across re-ups, `down --all` ownership scoping against a
 foreign kind cluster, and clean teardown. CI runs the suite under docker on
 every PR, and before every release, against rook master, release-1.21, and
 release-1.20, all of which deploy CSI through the ceph-csi-drivers chart. A
-released Rook v1.21.1 entry also runs with no checkout, on one worker,
-alongside a fast unit + vet job.
+released Rook v1.21.1 entry also runs with no checkout, on one worker, and two
+more do the same on dual-stack clusters (`ROOKET_IP_FAMILY=dual` and
+`dual-ipv6`, which the suite passes to `up` as `--ip-family` and checks the
+nodes', pods', and Services' addresses against), alongside a fast unit + vet
+job.
 
 ## Upgrading from older rooket
 

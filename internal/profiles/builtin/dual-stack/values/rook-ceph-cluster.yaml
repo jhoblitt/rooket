@@ -1,0 +1,6 @@
+cephClusterSpec:
+  network:
+    dualStack: true
+    # Drops the single family rooket names for an IPv6-first cluster, which
+    # dualStack takes the place of.
+    ipFamily: null
