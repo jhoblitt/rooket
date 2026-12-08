@@ -589,8 +589,11 @@ registry-port reuse across re-ups, `down --all` ownership scoping against a
 foreign kind cluster, and clean teardown. CI runs the suite under docker on
 every PR, and before every release, against rook master, release-1.21, and
 release-1.20, all of which deploy CSI through the ceph-csi-drivers chart. A
-released Rook v1.21.1 entry also runs with no checkout, on one worker,
-alongside a fast unit + vet job.
+released Rook v1.21.1 entry also runs with no checkout, on one worker, and two
+more do the same on dual-stack clusters (`ROOKET_IP_FAMILY=dual` and
+`dual-ipv6`, which the suite passes to `up` as `--ip-family` and checks the
+nodes', pods', and Services' addresses against), alongside a fast unit + vet
+job.
 
 ## Upgrading from older rooket
 

@@ -226,7 +226,7 @@ jobs:
           fi
 
   e2e:
-    name: rooket up/down e2e (docker, ${{ matrix.rook-ref || format('released {0}', matrix.rook-version) }})
+    name: rooket up/down e2e (docker, ${{ matrix.rook-ref || format('released {0}', matrix.rook-version) }}${{ matrix.ip-family && format(', {0}', matrix.ip-family) || '' }})
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -247,10 +247,19 @@ jobs:
           # newest release; it is a pin, not a range.
           - rook-version: v1.21.1
             workers: "1"
+          # The same on dual-stack clusters, IPv4 first and IPv6 first. Every
+          # other entry leaves --ip-family unset, which covers the default.
+          - rook-version: v1.21.1
+            workers: "1"
+            ip-family: dual
+          - rook-version: v1.21.1
+            workers: "1"
+            ip-family: dual-ipv6
     env:
       ROOK_REF: ${{ github.event.inputs.rook_ref || matrix.rook-ref }}
       WORKERS: ${{ matrix.workers || github.event.inputs.workers || '3' }}
       ROOKET_ROOK_VERSION: ${{ matrix.rook-version }}
+      ROOKET_IP_FAMILY: ${{ matrix.ip-family }}
       # Pin the cluster name: without it every rooket invocation derives the
       # name from its cwd, which must then never sit inside the rook checkout.
       ROOKET_NAME: rook

@@ -81,6 +81,7 @@ data:
 
 		args := []string{"up", "--dir", rookDir, "--workers", workers, "--name", clusterName,
 			"--with-only", "rbd"}
+		args = append(args, ipFamilyArgs()...)
 		if skipBlock {
 			args = append(args, "--skip-block")
 		}
