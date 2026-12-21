@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"os"
 	"os/exec"
 
@@ -36,7 +37,10 @@ clone's path.
 		}
 		c := exec.Command("kubectl", args...)
 		c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
-		return c.Run()
+		if err := c.Run(); err != nil {
+			return cmp.Or(vmNotServing(name), err)
+		}
+		return nil
 	},
 }
 

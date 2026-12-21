@@ -229,6 +229,32 @@ func TestResolveRegistryPort(t *testing.T) {
 			t.Fatalf("resolveRegistryPort = (%d, %v), want a free port >= 5001", got, err)
 		}
 	})
+
+	// A kind cluster's port changes once down has removed its registry. A VM
+	// cluster's down keeps the port its VM forwards, which only removing the
+	// VM clears.
+	t.Run("the advice in a conflict", func(t *testing.T) {
+		if err := writeRegistryPort("c4", 5123); err != nil {
+			t.Fatal(err)
+		}
+		_, err := resolveRegistryPort("c4", 9999, true)
+		const kind = `cluster "c4" already uses registry port 5123; omit --registry-port to reuse it, or run 'rooket down' first to change it`
+		if err == nil || err.Error() != kind {
+			t.Errorf("resolveRegistryPort for a kind cluster = %v, want %q", err, kind)
+		}
+
+		if err := writeMode("c5", modeVM); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeRegistryPort("c5", 5123); err != nil {
+			t.Fatal(err)
+		}
+		_, err = resolveRegistryPort("c5", 9999, true)
+		if err == nil || !strings.Contains(err.Error(), `cluster "c5" already uses registry port 5123`) ||
+			!strings.Contains(err.Error(), "rooket down --delete-disks --name c5") || strings.Contains(err.Error(), "'rooket down' first") {
+			t.Errorf("resolveRegistryPort for a VM cluster = %v, want it to say that only removing the VM with down --delete-disks frees the port", err)
+		}
+	})
 }
 
 // The e2e suite matches this error's "is it up?", so its text is pinned whole.

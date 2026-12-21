@@ -132,7 +132,7 @@ func TestUpSourceReleasedNeedsNoClone(t *testing.T) {
 	isolateUpSource(t)
 	parseUpFlags(t, "--rook-version=v1.20.7")
 
-	src, rookDir, err := upSource(upCmd, "released")
+	src, rookDir, err := upSource(upCmd, "released", modeKind)
 	if err != nil {
 		t.Fatalf("upSource: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestUpSourceReleasedRefusesAMissingDir(t *testing.T) {
 	upRookDir = missing
 	parseUpFlags(t, "--rook-version=v1.20.7")
 
-	if _, _, err := upSource(upCmd, "released"); err == nil || !strings.Contains(err.Error(), missing) {
+	if _, _, err := upSource(upCmd, "released", modeKind); err == nil || !strings.Contains(err.Error(), missing) {
 		t.Fatalf("upSource = %v, want the missing --dir refused, naming %s", err, missing)
 	}
 	if _, err := os.Stat(missing); err == nil {
@@ -181,7 +181,7 @@ func TestUpSourceSkipDeployRecordsNoVersionItCouldNotPull(t *testing.T) {
 	upSkipDeploy = true
 	parseUpFlags(t, "--rook-version=v9.9.9")
 
-	if _, _, err := upSource(upCmd, "released"); !errors.Is(err, pullErr) {
+	if _, _, err := upSource(upCmd, "released", modeKind); !errors.Is(err, pullErr) {
 		t.Fatalf("upSource = %v, want the pull's error", err)
 	}
 	if rec, ok := readSource("released"); ok {
@@ -198,7 +198,7 @@ func TestUpSourceRefusesForceBuildForARecordedRelease(t *testing.T) {
 	}
 	upForceBuild = true
 
-	if _, _, err := upSource(upCmd, "released"); err == nil || !strings.Contains(err.Error(), "--force-build") {
+	if _, _, err := upSource(upCmd, "released", modeKind); err == nil || !strings.Contains(err.Error(), "--force-build") {
 		t.Fatalf("upSource = %v, want --force-build refused", err)
 	}
 }
@@ -213,7 +213,7 @@ func TestUpSourceChecksProfilesInTheConfigHomeBeforeRecording(t *testing.T) {
 	}
 	parseUpFlags(t, "--rook-version=v1.20.7", "--config-dir="+config)
 
-	if _, _, err := upSource(upCmd, "released"); err == nil || !strings.Contains(err.Error(), "typo") {
+	if _, _, err := upSource(upCmd, "released", modeKind); err == nil || !strings.Contains(err.Error(), "typo") {
 		t.Fatalf("upSource = %v, want the configuration home's unknown profile refused", err)
 	}
 	if rec, ok := readSource("released"); ok {
@@ -230,25 +230,25 @@ func TestUpSourceReleasedLocatesTheConfigurationClone(t *testing.T) {
 	t.Chdir(enclosing)
 	parseUpFlags(t, "--rook-version=v1.20.7")
 
-	if _, rookDir, err := upSource(upCmd, "released"); err != nil || eval(t, rookDir) != eval(t, enclosing) {
+	if _, rookDir, err := upSource(upCmd, "released", modeKind); err != nil || eval(t, rookDir) != eval(t, enclosing) {
 		t.Errorf("upSource = (%q, %v), want the enclosing clone %s", rookDir, err, enclosing)
 	}
 	named := t.TempDir()
 	upRookDir = named
-	if _, rookDir, err := upSource(upCmd, "released"); err != nil || rookDir != named {
+	if _, rookDir, err := upSource(upCmd, "released", modeKind); err != nil || rookDir != named {
 		t.Errorf("with --dir, upSource = (%q, %v), want %s", rookDir, err, named)
 	}
 }
 
 func TestUpSourceCloneMode(t *testing.T) {
 	isolateUpSource(t)
-	if _, _, err := upSource(upCmd, "clone"); err == nil || !strings.Contains(err.Error(), "rook source tree") {
+	if _, _, err := upSource(upCmd, "clone", modeKind); err == nil || !strings.Contains(err.Error(), "rook source tree") {
 		t.Errorf("upSource with no clone = %v, want the missing clone refused", err)
 	}
 
 	rookDir := t.TempDir()
 	upRookDir = rookDir
-	src, got, err := upSource(upCmd, "clone")
+	src, got, err := upSource(upCmd, "clone", modeKind)
 	if err != nil {
 		t.Fatalf("upSource: %v", err)
 	}
@@ -269,20 +269,27 @@ func TestUpSourceRecordsTheNamedClone(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		point func(t *testing.T, built string)
+		mode  clusterMode
 	}{
+		{"--dir from inside another clone, in a VM", func(t *testing.T, built string) {
+			other := t.TempDir()
+			writeGoMod(t, other, rookModulePath)
+			t.Chdir(other)
+			upRookDir = built
+		}, modeVM},
 		{"--dir from outside any clone", func(t *testing.T, built string) {
 			upRookDir = built
-		}},
+		}, modeKind},
 		{"relative --dir", func(t *testing.T, built string) {
 			t.Chdir(filepath.Dir(built))
 			upRookDir = filepath.Base(built)
-		}},
+		}, modeKind},
 		{"$ROOK_DIR from inside another clone", func(t *testing.T, built string) {
 			other := t.TempDir()
 			writeGoMod(t, other, rookModulePath)
 			t.Chdir(other)
 			t.Setenv("ROOK_DIR", built)
-		}},
+		}, modeKind},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			isolateUpSource(t)
@@ -293,7 +300,7 @@ func TestUpSourceRecordsTheNamedClone(t *testing.T) {
 			writeGoMod(t, built, rookModulePath)
 			c.point(t, built)
 
-			if _, _, err := upSource(upCmd, "parked"); err != nil {
+			if _, _, err := upSource(upCmd, "parked", c.mode); err != nil {
 				t.Fatalf("upSource: %v", err)
 			}
 			// Cluster create writes the state dir next, from where up ran.

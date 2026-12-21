@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"github.com/jhoblitt/rooket/internal/engine"
 	"github.com/jhoblitt/rooket/internal/lio"
 	"github.com/jhoblitt/rooket/internal/registry"
+	"github.com/jhoblitt/rooket/internal/vm"
 )
 
 // keep restores *p to its current value when the test ends.
@@ -1023,5 +1025,400 @@ func TestDownWithoutARecordHonorsAnExplicitWorkers(t *testing.T) {
 	}
 	if got, want := deletedTargets(calls(t, log)), workerTargets(name, 0, 1); !slices.Equal(got, want) {
 		t.Errorf("deleted targets %v, want the explicit --workers 2's %v", got, want)
+	}
+}
+
+// stubVMDownHost gives a stubbed host VM cluster c1 as up leaves it: its VM's
+// files, its kubeconfig and its entry in the record of rooket's domains, with
+// f as the hypervisor and the domain in state, carrying rooket's marker or
+// not. It returns the stubs' log and the VM's files.
+func stubVMDownHost(t *testing.T, f *fakeHypervisor, state vm.State, marked bool) (string, testVMFiles) {
+	t.Helper()
+	newVMCluster(t, f, "c1")
+	log := stubDownHost(t, downHost{})
+	files := existingVM(t, "c1", recordedVM)
+	if err := recordDomain("c1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRegistryPort("c1", 5007); err != nil {
+		t.Fatal(err)
+	}
+	kc, err := kubeconfigPath("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kc, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if state != vm.Absent {
+		f.setDomain("c1", state, marked)
+	}
+	return log, files
+}
+
+// requireNoHostTeardown fails the test if the stubs' log shows any of a kind
+// cluster's teardown on the host.
+func requireNoHostTeardown(t *testing.T, log string) {
+	t.Helper()
+	for _, cmd := range []string{"kind", "targetcli", "iscsiadm", "sudo", "pkexec", "systemctl"} {
+		if strings.Contains(log, cmd+" ") {
+			t.Errorf("down of a VM cluster ran %s on the host:\n%s", cmd, log)
+		}
+	}
+}
+
+func requireFileGone(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%s is still there (stat: %v), want it removed", path, err)
+	}
+}
+
+func requireFileKept(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("%s: %v, want it kept", path, err)
+	}
+}
+
+func TestDownVMStops(t *testing.T) {
+	f := newFakeHypervisor()
+	log, files := stubVMDownHost(t, f, vm.Running, true)
+
+	out, err := runDown(t, "--name", "c1")
+	if err != nil {
+		t.Fatalf("down: %v\n%s", err, out)
+	}
+	requireCalls(t, f, "state c1", "marked c1", "shutdown c1", "state c1")
+	if r := readVMRecordOK(t, "c1"); !r.Down {
+		t.Error("vm.json does not record the cluster as down")
+	}
+	kc, err := kubeconfigPath("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireFileGone(t, kc)
+	requireKept(t, files)
+	requireFileKept(t, clusterLockFile(t, "c1"))
+	if names, _ := recordedDomains(); !slices.Equal(names, []string{"c1"}) {
+		t.Errorf("the record of rooket's VMs holds %q, want [c1]", names)
+	}
+	requireNoHostTeardown(t, calls(t, log))
+	for _, want := range []string{"==> [1/2] VM stop\n", "==> [2/2] VM removal (skipped", "rooket down complete."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("down printed\n%s\nwant %q", out, want)
+		}
+	}
+}
+
+// Removing the VM needs nothing of the guest, so --delete-disks forces it off
+// at once rather than asking it to power off first.
+func TestDownVMDeleteDisksRemoves(t *testing.T) {
+	f := newFakeHypervisor()
+	log, _ := stubVMDownHost(t, f, vm.Running, true)
+	dir, err := stateDirPath("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.hook = func(call string) {
+		if call == "destroy c1" || call == "undefine c1" {
+			requireFileKept(t, dir)
+		}
+	}
+
+	out, err := runDown(t, "--name", "c1", "--delete-disks")
+	if err != nil {
+		t.Fatalf("down --delete-disks: %v\n%s", err, out)
+	}
+	requireCalls(t, f, "state c1", "marked c1", "destroy c1", "undefine c1")
+	for _, want := range []string{"==> [1/2] VM stop (skipped; --delete-disks forces the VM off)\n", "==> [2/2] VM removal\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("down --delete-disks printed\n%s\nwant %q", out, want)
+		}
+	}
+	if s := f.domainState("c1"); s != vm.Absent {
+		t.Errorf("the domain is %s, want it undefined", s)
+	}
+	requireFileGone(t, dir)
+	requireFileGone(t, clusterLockFile(t, "c1"))
+	if names, err := recordedDomains(); err != nil || len(names) != 0 {
+		t.Errorf("the record of rooket's VMs holds %q (%v), want it empty", names, err)
+	}
+	requireNoHostTeardown(t, calls(t, log))
+}
+
+// A VM cluster whose VM record cannot be read is refused by every command
+// that would bring it up, so every command that takes it down still works,
+// and leaves the record as it is when it keeps the cluster.
+func TestDownVMWithUnreadableRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		run     func(t *testing.T) (string, error)
+		removed bool
+	}{
+		{"down --delete-disks", func(t *testing.T) (string, error) { return runDown(t, "--name", "c1", "--delete-disks") }, true},
+		{"down", func(t *testing.T) (string, error) { return runDown(t, "--name", "c1") }, false},
+		{"cluster delete", func(t *testing.T) (string, error) { return runStep(t, deleteCmd, "--name", "c1") }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHypervisor()
+			_, files := stubVMDownHost(t, f, vm.Running, true)
+			t.Setenv("KUBECONFIG", "")
+			dir, err := stateDirPath("c1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := filepath.Join(dir, vmRecordFile)
+			writeFile(t, record, "{")
+
+			out, err := tc.run(t)
+			if err != nil {
+				t.Fatalf("%s: %v\n%s", tc.name, err, out)
+			}
+			if tc.removed {
+				requireCall(t, f, "destroy c1")
+				requireCall(t, f, "undefine c1")
+				requireFileGone(t, dir)
+				return
+			}
+			requireCall(t, f, "shutdown c1")
+			requireNoCalls(t, f, "destroy", "undefine")
+			requireKept(t, files)
+			if got, err := os.ReadFile(record); err != nil || string(got) != "{" {
+				t.Errorf("vm.json holds %q (%v), want it left as it was", got, err)
+			}
+		})
+	}
+}
+
+// A plain down keeps a VM cluster's disks with its VM, and --delete-disks
+// removes both, so neither step can be skipped on its own.
+func TestDownVMRefusesSkipFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"--skip-cluster"},
+		{"--skip-block"},
+		{"--skip-block", "--delete-disks"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			f := newFakeHypervisor()
+			log, files := stubVMDownHost(t, f, vm.Running, true)
+
+			_, err := runDown(t, append([]string{"--name", "c1"}, args...)...)
+			if err == nil || !strings.Contains(err.Error(), args[0]) || !strings.Contains(err.Error(), "inside its VM") {
+				t.Fatalf("down %v = %v, want %s refused as meaningless for a VM cluster", args, err, args[0])
+			}
+			requireCalls(t, f)
+			if r := readVMRecordOK(t, "c1"); r.Down {
+				t.Error("a refused down recorded the cluster as down")
+			}
+			kc, err := kubeconfigPath("c1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireFileKept(t, kc)
+			requireKept(t, files)
+			if got := calls(t, log); got != "" {
+				t.Errorf("a refused down ran on the host:\n%s", got)
+			}
+		})
+	}
+}
+
+// An up --vm that stopped before defining a domain, as one does on a host
+// without libvirt, leaves a VM cluster that never had a VM. down clears it
+// without asking libvirt, which such a host cannot answer.
+func TestDownVMWithoutDomainNeedsNoLibvirt(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		kept bool
+	}{
+		{args: nil, kept: true},
+		{args: []string{"--delete-disks"}, kept: false},
+	} {
+		t.Run(fmt.Sprint(tc.args), func(t *testing.T) {
+			f := newFakeHypervisor()
+			newVMCluster(t, f, "c1")
+			log := stubDownHost(t, downHost{})
+			if err := writeRegistryPort("c1", 5007); err != nil {
+				t.Fatal(err)
+			}
+			dir, err := stateDirPath("c1")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := runDown(t, append([]string{"--name", "c1"}, tc.args...)...)
+			if err != nil {
+				t.Fatalf("down %v: %v\n%s", tc.args, err, out)
+			}
+			requireCalls(t, f)
+			requireNoHostTeardown(t, calls(t, log))
+			if tc.kept {
+				requireFileKept(t, dir)
+				requireFileKept(t, clusterLockFile(t, "c1"))
+				return
+			}
+			requireFileGone(t, dir)
+			requireFileGone(t, clusterLockFile(t, "c1"))
+		})
+	}
+}
+
+// A domain with the cluster's name that rooket did not create is reported, and
+// neither it nor anything of the cluster is removed.
+func TestDownVMRefusesForeignDomain(t *testing.T) {
+	f := newFakeHypervisor()
+	_, files := stubVMDownHost(t, f, vm.Running, false)
+	dir, err := stateDirPath("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = runDown(t, "--name", "c1", "--delete-disks")
+	if err == nil || !strings.Contains(err.Error(), "was not created by rooket") {
+		t.Fatalf("down --delete-disks over a foreign domain = %v, want it refused", err)
+	}
+	requireNoCalls(t, f, "shutdown", "destroy", "undefine")
+	requireFileKept(t, dir)
+	requireKept(t, files)
+	requireFileKept(t, clusterLockFile(t, "c1"))
+	if names, _ := recordedDomains(); !slices.Equal(names, []string{"c1"}) {
+		t.Errorf("the record of rooket's VMs holds %q, want [c1]", names)
+	}
+}
+
+// A VM whose cluster has lost its state directory is still the cluster's, as
+// list shows it, and down of that name reaches it.
+func TestDownLeftoverVM(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		args   []string
+		marked bool
+		want   vm.State
+		gone   bool // from the record of rooket's VMs
+	}{
+		{"down", nil, true, vm.ShutOff, false},
+		{"down --delete-disks", []string{"--delete-disks"}, true, vm.Absent, true},
+		{"a domain rooket did not create", []string{"--delete-disks"}, false, vm.Running, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFakeHypervisor()
+			vmSweepHost(t, f, downHost{})
+			addLeftover(t, f, "c1", vm.Running, tt.marked)
+
+			out, err := runDown(t, append([]string{"--name", "c1"}, tt.args...)...)
+			if refused := err != nil; refused == tt.marked {
+				t.Fatalf("down = %v, want an error only for a domain rooket did not create\n%s", err, out)
+			}
+			if got := f.domainState("c1"); got != tt.want {
+				t.Errorf("the VM is %s after down, want %s", got, tt.want)
+			}
+			if names, _ := recordedDomains(); slices.Contains(names, "c1") == tt.gone {
+				t.Errorf("the record of rooket's VMs holds %q, want c1 gone from it = %v", names, tt.gone)
+			}
+		})
+	}
+}
+
+// An image build in progress has a recorded VM and no state directory.
+func TestDownLeavesAnImageBuildsVM(t *testing.T) {
+	f := newFakeHypervisor()
+	vmSweepHost(t, f, downHost{})
+	addLeftover(t, f, "bake-4242", vm.Running, true)
+
+	if out, err := runDown(t, "--name", "bake-4242", "--delete-disks"); err != nil {
+		t.Fatalf("down: %v\n%s", err, out)
+	}
+	if got := f.domainState("bake-4242"); got != vm.Running {
+		t.Errorf("the image build's VM is %s after down, want it left running", got)
+	}
+}
+
+func TestClusterDeleteVMStops(t *testing.T) {
+	f := newFakeHypervisor()
+	log, files := stubVMDownHost(t, f, vm.Running, true)
+	keep(t, &deleteName)
+	deleteName = "c1"
+	t.Setenv("KUBECONFIG", "")
+
+	var err error
+	out := captureStdout(t, func() { err = deleteCmd.RunE(deleteCmd, nil) })
+	if err != nil {
+		t.Fatalf("cluster delete: %v\n%s", err, out)
+	}
+	requireCalls(t, f, "state c1", "marked c1", "shutdown c1", "state c1")
+	if r := readVMRecordOK(t, "c1"); !r.Down {
+		t.Error("vm.json does not record the cluster as down")
+	}
+	requireKept(t, files)
+	if got := calls(t, log); got != "" {
+		t.Errorf("cluster delete of a VM cluster ran on the host:\n%s", got)
+	}
+}
+
+// down of a kind cluster runs and prints the same with $ROOKET_VM exported as
+// without it, and asks no hypervisor or libvirt anything.
+func TestDownKindUnchanged(t *testing.T) {
+	const name = "k1"
+	for _, args := range [][]string{nil, {"--delete-disks"}} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			runs := map[string][2]string{}
+			for _, env := range []string{"", "1"} {
+				t.Run("ROOKET_VM="+env, func(t *testing.T) {
+					home := t.TempDir()
+					t.Setenv("HOME", home)
+					t.Setenv("ROOKET_VM", env)
+					f := newFakeHypervisor()
+					useFakeHypervisor(t, f)
+					dir, err := stateDirPath(name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					img := filepath.Join(dir, "worker0-disk0.img")
+					log := stubDownHost(t, downHost{
+						live:       []string{name},
+						containers: []string{registry.ContainerName(name)},
+						lio:        map[string]string{name + "-worker0-disk0": img},
+						byPath:     workerTargets(name, 0),
+					})
+					bin := filepath.Dir(log)
+					virsh := fmt.Sprintf("#!/bin/sh\nprintf 'virsh %%s\\n' \"$*\" >> %q\n", log)
+					if err := os.WriteFile(filepath.Join(bin, "virsh"), []byte(virsh), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := writeShape(name, clusterShape{Workers: 1, DiskCount: 1, IQNDate: "2003-01"}); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(img, nil, 0o644); err != nil {
+						t.Fatal(err)
+					}
+
+					out, err := runDown(t, append([]string{"--name", name}, args...)...)
+					if err != nil {
+						t.Fatalf("down: %v\n%s", err, out)
+					}
+					requireCalls(t, f)
+					got := calls(t, log)
+					if strings.Contains(got, "virsh ") {
+						t.Errorf("down of a kind cluster ran virsh:\n%s", got)
+					}
+					if !strings.Contains(got, "kind delete cluster --name "+name) {
+						t.Errorf("down of a kind cluster did not delete it on the host:\n%s", got)
+					}
+					normal := strings.NewReplacer(home, "<home>", bin, "<bin>")
+					runs[env] = [2]string{normal.Replace(got), normal.Replace(out)}
+				})
+			}
+			without, with := runs[""], runs["1"]
+			if without[0] == "" || with[0] == "" {
+				t.Fatal("a run did not finish")
+			}
+			if without[0] != with[0] {
+				t.Errorf("with ROOKET_VM=1 the host ran\n%s\nwant what it ran without:\n%s", with[0], without[0])
+			}
+			if without[1] != with[1] {
+				t.Errorf("with ROOKET_VM=1 down printed\n%s\nwant what it printed without:\n%s", with[1], without[1])
+			}
+		})
 	}
 }

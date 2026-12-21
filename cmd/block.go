@@ -57,12 +57,20 @@ Privilege requirements: targetcli, iscsiadm, and systemctl require root.
 rooket runs itemized through sudo -n when a passwordless grant is available
 (rooket's own rule, installed via 'rooket sudoers install', or any other
 passwordless sudo), otherwise falls back to a single pkexec prompt.
+
+For a cluster that runs in a VM — one recorded as such, or a new one given
+--vm or $ROOKET_VM=1 (see 'rooket up --help') — setup makes the VM exist and
+run, and the disk images, iSCSI targets and block devices are made inside it,
+needing no root on the host.
 `,
 	RunE: blockSetupRun,
 }
 
 func blockSetupRun(cmd *cobra.Command, _ []string) error {
 	if err := checkShapeFlags(cmd, 1); err != nil {
+		return err
+	}
+	if err := checkVMSizeFlags(cmd); err != nil {
 		return err
 	}
 	name, err := clusterName(blockSetupName)
@@ -75,6 +83,10 @@ func blockSetupRun(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	defer release()
+	mode, err := stepwiseMode(cmd, blockSetupName, refuseBlockSetupVMFlags)
+	if err != nil {
+		return err
+	}
 	if err := useRecordedShape(blockSetupName, cmd.Flags().Changed, reshape,
 		&blockSetupWorkers, &blockSetupDiskCount, &blockSetupIQNDate); err != nil {
 		return err
@@ -82,6 +94,9 @@ func blockSetupRun(cmd *cobra.Command, _ []string) error {
 
 	if err := validateIQNDate(blockSetupIQNDate); err != nil {
 		return err
+	}
+	if mode == modeVM {
+		return blockSetupVM(cmd, blockSetupName)
 	}
 	dataDir, err := blockDataDir(blockSetupName, blockSetupDataDir)
 	if err != nil {
@@ -402,6 +417,10 @@ Privilege requirements: iscsiadm and targetcli require root. rooket runs
 itemized through sudo -n when a passwordless grant is available (rooket's own
 rule, installed via 'rooket sudoers install', or any other passwordless sudo),
 otherwise falls back to a single pkexec prompt.
+
+A cluster that runs in a VM (see 'rooket up --help') keeps its disks in its
+VM, which keeps or removes them as a whole, so teardown refuses it: 'rooket
+down --delete-disks' removes them.
 `,
 	RunE: blockTeardownRun,
 }
@@ -418,6 +437,9 @@ func blockTeardownRun(cmd *cobra.Command, _ []string) error {
 	name, err := clusterName(blockTeardownName)
 	if err != nil {
 		return err
+	}
+	if isVM(name) {
+		return fmt.Errorf("cluster %q runs in a VM, whose disks are kept or removed as a whole: use 'rooket down --delete-disks'", name)
 	}
 	blockTeardownName = name
 	release, err := LockCluster(blockTeardownName)
@@ -837,6 +859,7 @@ func init() {
 	rootCmd.AddCommand(blockCmd)
 	blockCmd.AddCommand(blockSetupCmd)
 	blockCmd.AddCommand(blockTeardownCmd)
+	blockCmd.AddCommand(blockResolveCmd)
 
 	blockSetupCmd.Flags().StringVar(&blockSetupName, "name", "", "cluster name (used in iSCSI IQN naming)")
 	blockSetupCmd.Flags().IntVar(&blockSetupWorkers, "workers", 3, "number of workers; unset, an existing cluster's recorded value")
@@ -844,6 +867,7 @@ func init() {
 	blockSetupCmd.Flags().IntVar(&blockSetupDiskSizeGB, "disk-size", 10, "disk size in GiB")
 	blockSetupCmd.Flags().StringVar(&blockSetupDataDir, "data-dir", "", "directory for disk images (default: ~/.local/share/rooket/<name>)")
 	blockSetupCmd.Flags().StringVar(&blockSetupIQNDate, "iqn-date", "2003-01", "date component for IQNs (YYYY-MM); unset, an existing cluster's recorded value")
+	addVMFlags(blockSetupCmd)
 
 	blockTeardownCmd.Flags().StringVar(&blockTeardownName, "name", "", "cluster name (used in iSCSI IQN naming)")
 	blockTeardownCmd.Flags().IntVar(&blockTeardownWorkers, "workers", 3, "number of workers; unset, the cluster's recorded value, which a set flag must match")

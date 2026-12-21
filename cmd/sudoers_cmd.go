@@ -33,10 +33,10 @@ privilege boundary.
 	// engine, which sudoers has no use for and must not fail on: the rule can
 	// be installed on a host that has neither podman nor docker. Cobra runs the
 	// nearest PersistentPreRunE, so this covers all four subcommands. It still
-	// accepts the command line and applies --timestamps/--color, matching
+	// begins the command and applies --timestamps/--color, matching
 	// everything else root.go's version does short of the engine probe.
 	PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-		if err := acceptCommandLine(cmd); err != nil {
+		if err := beginCommand(cmd); err != nil {
 			return err
 		}
 		run.SetTimestamps(timestampsFlag)

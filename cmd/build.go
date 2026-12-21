@@ -102,7 +102,7 @@ func buildRun(out io.Writer, dir, name string, port int) error {
 	stamped := false
 	if !buildForce {
 		stamp := readBuildStamp(name)
-		reason, repush = buildSkipCheck(out, fp, fpErr, stamp, containerEngine, dir, name, port, buildNamespace, buildTag, gitRef)
+		reason, repush = buildSkipCheck(out, fp, fpErr, stamp, dir, name, port, buildNamespace, buildTag, gitRef)
 		if reason == "" {
 			run.Fprintf(out, "==> build skipped: rook tree unchanged since last push; %s present in registry (--force-build to rebuild)\n",
 				stampRefs(stamp.Images))

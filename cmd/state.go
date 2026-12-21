@@ -13,6 +13,7 @@ import (
 
 	"github.com/jhoblitt/rooket/internal/cluster"
 	"github.com/jhoblitt/rooket/internal/engine"
+	"github.com/jhoblitt/rooket/internal/vm"
 )
 
 // clusterName resolves the name of the cluster a command with a --name flag
@@ -380,13 +381,14 @@ func writeRegistryPort(name string, port int) error {
 	return os.WriteFile(filepath.Join(dir, "registry-port"), []byte(strconv.Itoa(port)+"\n"), 0o644)
 }
 
-// recordedPorts maps each registry port another cluster has recorded to the
-// cluster that recorded it, skipping the caller's own.
+// recordedPorts maps each registry port, and each VM's SSH and API port,
+// another cluster has recorded to the cluster that recorded it, skipping the
+// caller's own.
 //
-// A bind probe cannot see these. A cluster whose registry is merely stopped —
-// the normal state after a reboot — holds no port at all, so probing alone
-// hands its port to whoever asks next; that cluster's next run then finds its
-// port taken, discards its registry and re-picks, losing the images it had
+// A bind probe cannot see these. A cluster whose registry or VM is merely
+// stopped — the normal state after a reboot — holds no port at all, so probing
+// alone hands its port to whoever asks next; that cluster's next run then finds
+// its port taken, discards its registry and re-picks, losing the images it had
 // pushed. Ports are cheap and that churn is not.
 func recordedPorts(exceptCluster string) map[int]string {
 	_, names, err := stateDirNames()
@@ -400,6 +402,13 @@ func recordedPorts(exceptCluster string) map[int]string {
 		}
 		if p := readRegistryPort(n); p != 0 {
 			taken[p] = n
+		}
+		if r, ok := readVMRecord(n); ok {
+			for _, p := range []int{r.SSHPort, r.APIPort} {
+				if p != 0 {
+					taken[p] = n
+				}
+			}
 		}
 	}
 	return taken
@@ -448,12 +457,18 @@ func portFree(p int) bool {
 // --registry-port wins, except that conflicting with the port already recorded
 // for the cluster is an error rather than a silent override: the registry
 // container and every node's containerd mirror config were set up with the
-// recorded port, so changing it requires recreating the cluster. Without the
+// recorded port, so changing it requires recreating the cluster. A VM
+// cluster's VM forwards the port too, and its down keeps it. Without the
 // flag, the recorded port is reused (so repeat runs stay consistent), else the
 // first free port from 5001.
 func resolveRegistryPort(name string, flagPort int, flagChanged bool) (int, error) {
 	persisted := readRegistryPort(name)
 	if flagChanged {
+		if persisted != 0 && persisted != flagPort && isVM(name) {
+			return 0, fmt.Errorf("cluster %q already uses registry port %d, which was fixed when its VM was defined; "+
+				"omit --registry-port to reuse it, or run 'rooket down --delete-disks --name %s', which removes the VM and its disks, to change it",
+				name, persisted, name)
+		}
 		if persisted != 0 && persisted != flagPort {
 			return 0, fmt.Errorf("cluster %q already uses registry port %d; "+
 				"omit --registry-port to reuse it, or run 'rooket down' first to change it",
@@ -492,4 +507,34 @@ func liveClusters() (live map[string][]engine.Engine, consulted, failed []engine
 		}
 	}
 	return live, consulted, failed
+}
+
+// vmLive returns the state of each domain in the record of rooket's domains
+// that exists and carries rooket's marker. A domain without the marker is not
+// rooket's and is left out. A host with no recorded domain asks libvirt
+// nothing.
+func vmLive() (map[string]vm.State, error) {
+	names, err := recordedDomains()
+	if err != nil {
+		return nil, err
+	}
+	live := map[string]vm.State{}
+	for _, n := range names {
+		// Traced to stderr, as liveClusters is.
+		state, err := hv.State(os.Stderr, n)
+		if err != nil {
+			return nil, err
+		}
+		if state == vm.Absent {
+			continue
+		}
+		marked, err := hv.Marked(os.Stderr, n)
+		if err != nil {
+			return nil, err
+		}
+		if marked {
+			live[n] = state
+		}
+	}
+	return live, nil
 }

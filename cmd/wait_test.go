@@ -141,6 +141,7 @@ type waitHarness struct {
 	now   time.Time
 	slept []time.Duration
 	calls []string
+	off   error // what the cluster's VM not running is reported with
 	out   bytes.Buffer
 	diag  bytes.Buffer
 }
@@ -175,6 +176,7 @@ func (h *waitHarness) kubectl(ctx context.Context, args ...string) (string, erro
 func (h *waitHarness) waiter() readyWaiter {
 	return readyWaiter{
 		kubectl:    h.kubectl,
+		off:        func() error { return h.off },
 		now:        func() time.Time { return h.now },
 		sleep:      func(d time.Duration) { h.slept = append(h.slept, d); h.now = h.now.Add(d) },
 		interval:   10 * time.Second,

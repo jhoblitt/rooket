@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -83,6 +84,14 @@ create --help'); a running one is refused rather than rebuilt. Any other state
 it cannot resume — missing nodes, an unreachable apiserver, nodes that never
 come back — is reported for you to decide on.
 
+With --vm, or $ROOKET_VM=1 for a cluster that does not exist yet, the cluster
+runs inside a VM of its own in the user's libvirt session: block setup and
+cluster creation run in the VM, so up needs no root and gives the host no
+iSCSI targets or block devices, while build, deploy and wait run on the host
+as above. The cluster is recorded as a VM cluster, and later commands follow
+the record without --vm. --vm-memory, --vm-cpus and --vm-disk size a VM when
+it is created.
+
 Example:
   rooket up --dir ~/github/rook                  # from a rook clone
   rooket up --name rgw-go --rook-version v1.20.7 # released Rook, no clone
@@ -96,6 +105,9 @@ Example:
 		if err := checkShapeFlags(cmd, 1); err != nil {
 			return err
 		}
+		if err := checkVMSizeFlags(cmd); err != nil {
+			return err
+		}
 		name, err := useClusterOrRookDir(upName, upRookDir, cmd.Flags().Changed("rook-version"))
 		if err != nil {
 			return err
@@ -105,6 +117,11 @@ Example:
 			return err
 		}
 		defer release()
+
+		mode, err := decideMode(cmd, name, refuseUpVMFlags)
+		if err != nil {
+			return err
+		}
 
 		upName = name
 		// A cluster brought back up keeps the shape it was created with unless
@@ -128,7 +145,7 @@ Example:
 			return err
 		}
 
-		src, rookDir, err := upSource(cmd, name)
+		src, rookDir, err := upSource(cmd, name, mode)
 		if err != nil {
 			return err
 		}
@@ -144,7 +161,9 @@ Example:
 		blockSkipped := upSkipBlock || upDiskCount == 0
 		var runBlock func(io.Writer) error
 		blockPromptFree := true
-		if !blockSkipped {
+		// A VM cluster's disks are its VM's: nothing here may look at the
+		// host's iSCSI state or its ways to root.
+		if !blockSkipped && mode != modeVM {
 			dataDir, err := blockDataDir(upName, "")
 			if err != nil {
 				return err
@@ -177,19 +196,26 @@ Example:
 		portExplicit := cmd.Flags().Changed("registry-port")
 		createRun := func(w io.Writer) error {
 			if err := createClusterRun(w, upName, upRegistryPort, portExplicit,
-				upWorkers, upDiskCount, upIQNDate, upPromVersion, upPromRelease, upNodeImage, ipFamily); err != nil {
+				upWorkers, upDiskCount, upIQNDate, upPromVersion, upPromRelease, upNodeImage, ipFamily,
+				createOpts{}); err != nil {
 				return fmt.Errorf("cluster create: %w", err)
 			}
 			return nil
 		}
+		steps := kindUpSteps
+		if mode == modeVM {
+			units := newUpVM(cmd, upName, ipFamily, portExplicit)
+			defer units.close()
+			infra, createRun, infraOverlapSafe, steps = units.start, units.create, true, vmUpSteps
+		}
 
 		if upSkipBuild || released {
-			if err := upStep("[1/4] block setup + node image", false, func() error {
+			if err := upStep("[1/4] "+steps.infra, false, func() error {
 				return infra(os.Stdout)
 			}); err != nil {
 				return err
 			}
-			if err := upStep("[2/4] cluster create", false, func() error {
+			if err := upStep("[2/4] "+steps.create, false, func() error {
 				return createRun(os.Stdout)
 			}); err != nil {
 				return err
@@ -203,7 +229,7 @@ Example:
 			} else {
 				run.Printf("==> [3/4] build (skipped)\n")
 			}
-		} else if err := upCreateAndBuild(createRun, infra, infraOverlapSafe, rookDir); err != nil {
+		} else if err := upCreateAndBuild(createRun, infra, infraOverlapSafe, rookDir, steps); err != nil {
 			return err
 		}
 
@@ -270,15 +296,17 @@ func releasedBuildConflict(released, forceBuild bool) error {
 }
 
 // upSource settles where the cluster's Rook comes from before anything is
-// stood up, so a missing clone, an unreachable chart repository, or a bad
-// profile selection fails fast. The rook directory it returns is the clone to
+// stood up, so a missing clone, an unreachable chart repository, a bad
+// profile selection, or host networking asked of a cluster that is to run in a
+// VM fails fast. The rook directory it returns is the clone to
 // build and deploy; for a released Rook it only locates the configuration
 // home, as deploy's --dir does. The source is recorded here because deploy,
 // which up runs with none of its own flags set, takes it from the record, and
 // last, so an up refused here leaves the record as it was. So is a clone that
 // --dir or $ROOK_DIR names, which prune judges the cluster by (see
-// clonePathFile).
-func upSource(cmd *cobra.Command, name string) (clusterSource, string, error) {
+// clonePathFile). A cluster of mode VM has its mode recorded ahead of every
+// record but the clone's.
+func upSource(cmd *cobra.Command, name string, mode clusterMode) (clusterSource, string, error) {
 	src, changed, err := resolveSource(name, upRookVersion, cmd.Flags().Changed("rook-version"),
 		upConfigDir, cmd.Flags().Changed("config-dir"))
 	if err != nil {
@@ -312,25 +340,41 @@ func upSource(cmd *cobra.Command, name string) (clusterSource, string, error) {
 	// Pulled even when deploy is skipped: the record is written below, and one
 	// naming a version that was never published would steer every later
 	// command to it.
+	charts := rookDir
 	if released {
-		if _, err := releasedCharts(src.RookVersion); err != nil {
+		if charts, err = releasedCharts(src.RookVersion); err != nil {
 			return clusterSource{}, "", err
 		}
 	}
 	if !upSkipDeploy {
-		if err := checkProfileSelection(configHome(src, rookDir), cmd.Flags().Changed("with-only")); err != nil {
+		config := configHome(src, rookDir)
+		if err := checkProfileSelection(config, cmd.Flags().Changed("with-only")); err != nil {
 			return clusterSource{}, "", err
+		}
+		if mode == modeVM {
+			deployed := rookSource{charts: charts, config: config, released: src.RookVersion}
+			if err := refuseUpVMHostNetwork(name, deployed, cmd.Flags().Changed("with-only")); err != nil {
+				return clusterSource{}, "", err
+			}
 		}
 	}
 	// A clone named by --dir or $ROOK_DIR is the one this cluster is built
 	// from, but every other write to the state dir, writeSource's included,
 	// would record the working directory's clone instead, and the first
 	// record stands.
+	var clone string
 	if !released {
-		if clone := enclosingClone(namedRookDir(upRookDir)); clone != "" {
-			if _, err := ensureStateDirFrom(name, clone); err != nil {
-				return clusterSource{}, "", err
-			}
+		clone = enclosingClone(namedRookDir(upRookDir))
+	}
+	// Ahead of every other record, so that no run can leave a VM cluster's
+	// state directory reading as a kind cluster's.
+	if mode == modeVM {
+		if err := writeModeFrom(name, modeVM, cmp.Or(clone, enclosingClone("."))); err != nil {
+			return clusterSource{}, "", err
+		}
+	} else if clone != "" {
+		if _, err := ensureStateDirFrom(name, clone); err != nil {
+			return clusterSource{}, "", err
 		}
 	}
 	if changed {
@@ -356,13 +400,14 @@ func upSource(cmd *cobra.Command, name string) (clusterSource, string, error) {
 // joins the concurrent region — overlapping make — only when make actually runs
 // and infraOverlapSafe says block setup will not prompt on the terminal;
 // otherwise it runs serially in front, where it can own the terminal and there
-// is no make to overlap anyway.
+// is no make to overlap anyway. For a VM cluster, infra makes the VM run and
+// create is the guest's half; steps names them in the banners.
 //
 // Neither side is cancelled on the other's failure: killing make would
 // orphan the container build it spawned, and its warm caches help the retry.
 // The failing side prints an immediate one-line notice; both errors surface
 // after the join.
-func upCreateAndBuild(createRun, infra func(io.Writer) error, infraOverlapSafe bool, rookDir string) error {
+func upCreateAndBuild(createRun, infra func(io.Writer) error, infraOverlapSafe bool, rookDir string, steps upSteps) error {
 	buildForce = upForceBuild
 	gitRef, gitErr := gitHeadRef(rookDir)
 	if gitErr != nil {
@@ -376,7 +421,7 @@ func upCreateAndBuild(createRun, infra func(io.Writer) error, infraOverlapSafe b
 		stamp := readBuildStamp(upName)
 		// The hint probe is silent (io.Discard): when it misses, the
 		// authoritative post-join gate repeats and traces the same probes.
-		reason, repush := buildSkipCheck(io.Discard, fp, fpErr, stamp, containerEngine, rookDir, upName,
+		reason, repush := buildSkipCheck(io.Discard, fp, fpErr, stamp, rookDir, upName,
 			upRegistryPort, buildNamespace, "", gitRef)
 		// Only a compile-side miss starts make early; publish-side gaps wait
 		// for the post-join gate (the registry may not even exist yet).
@@ -409,16 +454,16 @@ func upCreateAndBuild(createRun, infra func(io.Writer) error, infraOverlapSafe b
 	// terminal prompt; otherwise run it serially in front.
 	overlap := startMake && infraOverlapSafe
 	if !overlap {
-		if err := upStep("[1/4] block setup + node image", false, func() error { return infra(os.Stdout) }); err != nil {
+		if err := upStep("[1/4] "+steps.infra, false, func() error { return infra(os.Stdout) }); err != nil {
 			return err
 		}
 		infra = nil
 	}
 
 	sw := newSwitchWriter("=== cluster create output (ran concurrently with build) ===\n")
-	createBanner := "[2/4] cluster create"
+	createBanner := "[2/4] " + steps.create
 	if infra != nil {
-		createBanner = "[1-2/4] block setup + node image + cluster create"
+		createBanner = "[1-2/4] " + steps.infra + " + " + steps.create
 	}
 	run.Printf("==> %s (concurrent with [3/4] build)\n", createBanner)
 	run.Printf("==> [3/4] build\n")
@@ -521,6 +566,15 @@ func upWaitStep(name string, skipDeploy bool, timeout time.Duration, diag io.Wri
 	return upStep("wait", false, func() error { return waitForCluster(name, timeout, diag) })
 }
 
+// upSteps names up's first two steps, which are different work for a VM
+// cluster than for a kind cluster.
+type upSteps struct{ infra, create string }
+
+var (
+	kindUpSteps = upSteps{infra: "block setup + node image", create: "cluster create"}
+	vmUpSteps   = upSteps{infra: "VM start", create: "cluster create in the VM"}
+)
+
 // upStep runs one numbered up step, printing its banner and, when it ran, its
 // duration on completion.
 func upStep(banner string, skipped bool, fn func() error) error {
@@ -569,4 +623,5 @@ func init() {
 	upCmd.Flags().BoolVar(&upWait, "wait", false, "after deploying, wait until the cluster is ready for clients (see 'rooket wait --help')")
 	upCmd.Flags().DurationVar(&upWaitTimeout, "wait-timeout", defaultWaitTimeout, "how long --wait waits before failing")
 	upCmd.MarkFlagsMutuallyExclusive("skip-build", "force-build")
+	addVMFlags(upCmd)
 }

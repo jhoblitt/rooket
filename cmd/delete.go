@@ -29,6 +29,12 @@ var deleteCmd = &cobra.Command{
 
 The iSCSI targets themselves set up by 'rooket block setup' are not removed and
 must be torn down separately if desired.
+
+For a cluster that runs in a VM (see 'rooket up --help'), delete does what
+'rooket down' does: it records the cluster as down and stops its VM, keeping
+the VM's disks. What is left of the cluster is deleted in the VM, its OSD
+disks zapped, the next time the cluster is brought up there, so --zap=false is
+refused. 'rooket down --delete-disks' removes the VM and its disks instead.
 `,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name, err := useCluster(deleteName)
@@ -40,6 +46,10 @@ must be torn down separately if desired.
 			return err
 		}
 		defer release()
+
+		if isVM(name) {
+			return deleteVM(cmd, name)
+		}
 
 		deleteName = name
 		regName := registry.ContainerName(deleteName)

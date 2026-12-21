@@ -16,6 +16,7 @@ import (
 
 	"github.com/jhoblitt/rooket/internal/engine"
 	"github.com/jhoblitt/rooket/internal/lio"
+	"github.com/jhoblitt/rooket/internal/vm"
 )
 
 func TestParseStrandedByPathLink(t *testing.T) {
@@ -180,8 +181,18 @@ func TestDiscoverStrandedFindsWhatByPathCannot(t *testing.T) {
 // printed, restoring its flags afterwards. The host is stubDownHost's.
 func runPrune(t *testing.T, args ...string) (string, error) {
 	t.Helper()
+	setPruneFlags(t, args...)
+	var err error
+	out := captureStdout(t, func() { err = pruneCmd.RunE(pruneCmd, nil) })
+	return out, err
+}
+
+// setPruneFlags gives prune args as its command line, restoring its flags when
+// the test ends. The host is stubDownHost's.
+func setPruneFlags(t *testing.T, args ...string) {
+	t.Helper()
 	if hostLIORoot() == lio.DefaultRoot || hostByPathDir() == iscsiByPathDir {
-		t.Fatal("runPrune without stubDownHost would read this machine's iSCSI configuration and sessions")
+		t.Fatal("prune without stubDownHost would read this machine's iSCSI configuration and sessions")
 	}
 	for _, p := range []*bool{&pruneForce, &pruneDryRun, &pruneInclParked} {
 		keep(t, p)
@@ -197,9 +208,6 @@ func runPrune(t *testing.T, args ...string) (string, error) {
 	if err := pruneCmd.ParseFlags(args); err != nil {
 		t.Fatalf("parse %v: %v", args, err)
 	}
-	var err error
-	out := captureStdout(t, func() { err = pruneCmd.RunE(pruneCmd, nil) })
-	return out, err
 }
 
 // prune reads the host's iSCSI configuration through hostLIORoot, as down does,
@@ -850,9 +858,9 @@ func TestPruneExecuteRechecksEachClusterUnderItsLock(t *testing.T) {
 }
 
 // pruneRecheck asks of each cluster prune holds what the scan asked, with the
-// scan's probes: an orphan must still have no live kind cluster and no owner
-// (unless parked clusters are in scope), and a stranded cluster no live kind
-// cluster and no state dir.
+// scan's probes: an orphan must still have no live kind cluster, still be a
+// kind cluster, and have no owner (unless parked clusters are in scope), and a
+// stranded cluster no live kind cluster and no state dir.
 func TestPruneRecheck(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	root, err := stateDirRoot()
@@ -866,23 +874,35 @@ func TestPruneRecheck(t *testing.T) {
 		abandoned = "w5-abandoned"  // orphan that still is one
 		gotState  = "w5-got-state"  // stranded, with a state dir now
 		stranded  = "w5-stranded"   // stranded, and still so
+		nowVM     = "w5-now-vm"     // orphan brought up again in a VM
+		nowFiles  = "w5-now-files"  // orphan whose state dir holds a VM's record now, with no mode record
+		recorded  = "w5-recorded"   // orphan, still one, whose name the record of rooket's domains holds
 	)
 	stubDownHost(t, downHost{live: []string{cameUp}})
-	for _, n := range []string{cameUp, nowParked, abandoned, gotState} {
+	for _, n := range []string{cameUp, nowParked, abandoned, gotState, recorded} {
 		if err := os.MkdirAll(filepath.Join(root, n), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	writeFile(t, filepath.Join(root, nowParked, clonePathFile), clone+"\n")
-	orphans := map[string]bool{cameUp: true, nowParked: true, abandoned: true}
-	held := []string{abandoned, cameUp, gotState, nowParked, stranded}
+	if err := writeMode(nowVM, modeVM); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeVMRecord(nowFiles, vmRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordDomain(recorded); err != nil {
+		t.Fatal(err)
+	}
+	orphans := map[string]bool{cameUp: true, nowParked: true, abandoned: true, nowVM: true, nowFiles: true, recorded: true}
+	held := []string{abandoned, cameUp, gotState, nowFiles, nowParked, nowVM, recorded, stranded}
 
 	for _, tc := range []struct {
 		includeParked bool
 		want          []string
 	}{
-		{false, []string{cameUp, gotState, nowParked}},
-		{true, []string{cameUp, gotState}},
+		{false, []string{cameUp, gotState, nowFiles, nowParked, nowVM}},
+		{true, []string{cameUp, gotState, nowFiles, nowVM}},
 	} {
 		t.Run(fmt.Sprintf("include-parked=%v", tc.includeParked), func(t *testing.T) {
 			changed, err := pruneRecheck(root, orphans, tc.includeParked, held)
@@ -901,4 +921,225 @@ func TestPruneRecheck(t *testing.T) {
 			t.Error("pruneRecheck = nil error, want it to refuse to answer without every engine")
 		}
 	})
+}
+
+// A VM cluster whose VM is running, or is otherwise not shut off, is live: prune
+// leaves it whole though its owner is gone, as it does a live kind cluster. So
+// is one whose VM is shut off but whose cluster was never taken down, as after
+// a host reboot stops every VM: a kind cluster whose nodes exited is live
+// too. A record that cannot be read says nothing either way, and keeps it.
+func TestPruneKeepsRunningVMCluster(t *testing.T) {
+	const name = "vm-live"
+	for _, tc := range []struct {
+		name   string
+		state  vm.State
+		record string // what vm.json holds instead of the record, when set
+	}{
+		{name: "running", state: vm.Running},
+		{name: "paused", state: vm.Paused},
+		{name: "shut off, never taken down", state: vm.ShutOff},
+		{name: "shut off, its record unreadable", state: vm.ShutOff, record: "{"},
+		{name: "shut off, its record lost", state: vm.ShutOff, record: "lost"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := tc.state
+			f := newFakeHypervisor()
+			vmSweepHost(t, f, downHost{})
+			files := addVMCluster(t, f, name, state, "")
+			dir, err := stateDirPath(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch record := filepath.Join(dir, vmRecordFile); tc.record {
+			case "":
+			case "lost":
+				if err := os.Remove(record); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				writeFile(t, record, tc.record)
+			}
+
+			out, err := runPrune(t, "--force")
+			if err != nil {
+				t.Fatalf("prune: %v\n%s", err, out)
+			}
+			if says, want := strings.Contains(out, "keeping "+dir), tc.record != ""; says != want || (!want && strings.Contains(out, dir)) {
+				t.Errorf("prune printed\n%s\nwant it to say it keeps %s = %v", out, dir, want)
+			}
+			requireNoCalls(t, f, "shutdown", "destroy", "undefine")
+			requireKept(t, files)
+			if names, _ := recordedDomains(); !slices.Equal(names, []string{name}) {
+				t.Errorf("the record of rooket's VMs holds %q, want [%s]", names, name)
+			}
+		})
+	}
+}
+
+// prune removes an orphaned VM cluster that was taken down, its VM with
+// vmRemove before its state dir, which holds the VM's disks, all under the
+// cluster's lock, and leaves no lock file or record entry behind. One that
+// never had a VM is removed without asking libvirt, and one whose clone exists
+// is parked, as a kind cluster is.
+func TestPruneRemovesStoppedOrphanVM(t *testing.T) {
+	const name = "vm-orphan"
+	t.Run("its VM shut off by down", func(t *testing.T) {
+		f := newFakeHypervisor()
+		vmSweepHost(t, f, downHost{})
+		root, err := stateDirRoot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		addVMCluster(t, f, name, vm.ShutOff, "")
+		recordTakenDown(t, name)
+		dir := filepath.Join(root, name)
+		f.hook = func(call string) {
+			if call == "destroy "+name || call == "undefine "+name {
+				if _, err := os.Stat(dir); err != nil {
+					t.Errorf("at %q the state dir is gone: %v", call, err)
+				}
+				if !clusterLockHeld(t, root, name) {
+					t.Errorf("%q ran without the cluster's lock", call)
+				}
+			}
+		}
+
+		out, err := runPrune(t, "--force")
+		if err != nil {
+			t.Fatalf("prune: %v\n%s", err, out)
+		}
+		requireCall(t, f, "destroy "+name)
+		requireCall(t, f, "undefine "+name)
+		requireFileGone(t, dir)
+		requireFileGone(t, clusterLockFile(t, name))
+		if names, err := recordedDomains(); err != nil || len(names) != 0 {
+			t.Errorf("the record of rooket's VMs holds %q (%v), want it empty", names, err)
+		}
+	})
+
+	t.Run("no VM ever", func(t *testing.T) {
+		f := newFakeHypervisor()
+		vmSweepHost(t, f, downHost{})
+		if err := writeMode(name, modeVM); err != nil {
+			t.Fatal(err)
+		}
+		dir, err := stateDirPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if out, err := runPrune(t, "--force"); err != nil {
+			t.Fatalf("prune: %v\n%s", err, out)
+		}
+		requireCalls(t, f)
+		requireFileGone(t, dir)
+		requireFileGone(t, clusterLockFile(t, name))
+	})
+
+	t.Run("parked", func(t *testing.T) {
+		f := newFakeHypervisor()
+		vmSweepHost(t, f, downHost{})
+		files := addVMCluster(t, f, name, vm.ShutOff, "")
+		recordTakenDown(t, name)
+		dir, err := stateDirPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, clonePathFile), t.TempDir()+"\n")
+
+		out, err := runPrune(t, "--force")
+		if err != nil {
+			t.Fatalf("prune: %v\n%s", err, out)
+		}
+		if want := "keeping " + dir; !strings.Contains(out, want) {
+			t.Errorf("prune printed\n%s\nwant %q", out, want)
+		}
+		requireNoCalls(t, f, "destroy", "undefine")
+		requireKept(t, files)
+	})
+}
+
+// prune asks again, under the cluster's lock, whether an orphaned VM cluster
+// it planned to remove is still not live by the same rule: one whose record
+// no longer says it was taken down, as when an up began after prune looked,
+// is left whole.
+func TestPruneRechecksAVMClusterUnderItsLock(t *testing.T) {
+	const name = "vm-orphan"
+	f := newFakeHypervisor()
+	vmSweepHost(t, f, downHost{})
+	files := addVMCluster(t, f, name, vm.ShutOff, "")
+	recordTakenDown(t, name)
+	lockFile := clusterLockFile(t, name)
+	keep(t, &betweenOpenAndFlock)
+	betweenOpenAndFlock = func(p string) {
+		if p != lockFile {
+			return
+		}
+		r, _ := readVMRecord(name)
+		r.Down = false
+		if err := writeVMRecord(name, r); err != nil {
+			t.Error(err)
+		}
+	}
+
+	out, err := runPrune(t, "--force")
+	if err != nil {
+		t.Fatalf("prune: %v\n%s", err, out)
+	}
+	if want := fmt.Sprintf("skipping cluster %q: its VM is shut off, but the cluster was not taken down", name); !strings.Contains(out, want) {
+		t.Errorf("prune printed\n%s\nwant %q", out, want)
+	}
+	requireNoCalls(t, f, "shutdown", "destroy", "undefine")
+	requireKept(t, files)
+}
+
+// prune removes a leftover, a domain rooket recorded whose cluster has no
+// state dir, and drops it from the record, under the cluster's lock and the
+// image cache's: an image build holds the cache's lock for as long as its own
+// throwaway domain, recorded with no state dir, looks just the same. A
+// leftover whose domain no longer exists is only dropped from the record, and
+// one rooket did not create is left alone and stays recorded.
+func TestPruneRemovesStrandedDomain(t *testing.T) {
+	f := newFakeHypervisor()
+	_, cache := vmSweepHost(t, f, downHost{})
+	root, err := stateDirRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const off, running, build, gone, foreign = "vm-left-off", "vm-left-running", "bake-4242", "vm-left-gone", "vm-left-foreign"
+	addLeftover(t, f, off, vm.ShutOff, true)
+	addLeftover(t, f, running, vm.Running, true)
+	addLeftover(t, f, build, vm.Running, true)
+	addLeftover(t, f, gone, vm.Absent, false)
+	addLeftover(t, f, foreign, vm.Running, false)
+	f.hook = func(call string) {
+		verb, n, _ := strings.Cut(call, " ")
+		if (verb == "destroy" || verb == "undefine") && (!clusterLockHeld(t, root, n) || !cacheLockHeld(t, cache)) {
+			t.Errorf("%q ran without the lock of the cluster and of the image cache", call)
+		}
+	}
+
+	out, err := runPrune(t, "--force")
+	if err != nil {
+		t.Fatalf("prune: %v\n%s", err, out)
+	}
+	for _, n := range []string{off, running, build} {
+		requireCall(t, f, "destroy "+n)
+		requireCall(t, f, "undefine "+n)
+	}
+	for _, c := range f.log() {
+		if verb, n, _ := strings.Cut(c, " "); (n == gone || n == foreign) && verb != "state" && verb != "marked" {
+			t.Errorf("hypervisor calls = %q, want only questions for %s and %s", f.log(), gone, foreign)
+		}
+	}
+	if names, err := recordedDomains(); err != nil || !slices.Equal(names, []string{foreign}) {
+		t.Errorf("the record of rooket's VMs holds %q (%v), want only [%s]", names, err, foreign)
+	}
+	if want := vm.DomainName(foreign); !strings.Contains(out, want) || !strings.Contains(out, "not created by rooket") {
+		t.Errorf("prune printed\n%s\nwant it to say it leaves %s alone, as rooket did not create it", out, want)
+	}
+	for _, n := range []string{off, running, build, gone, foreign} {
+		requireFileGone(t, filepath.Join(root, n))
+		requireFileGone(t, clusterLockFile(t, n))
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/jhoblitt/rooket/internal/run"
+	"github.com/jhoblitt/rooket/internal/vm"
 	"github.com/spf13/cobra"
 )
 
@@ -22,7 +23,10 @@ with no state dir is a kind cluster rooket did not create (or whose state was
 pruned). A row that is not live still has its state — a plain 'rooket down'
 keeps the disk images and iSCSI targets so the next 'up' reuses them, so bring
 it back with 'rooket up' or reclaim it with 'rooket down --delete-disks'.
-'rooket prune' sweeps only the ones whose rook clone is gone.
+'rooket prune' sweeps only the ones whose rook clone is gone. A cluster that
+runs in a VM is live, shown as vm, while its VM runs. A VM rooket recorded for
+a cluster that has no state dir is listed too, even once the VM is gone, as a
+leftover 'rooket prune' removes.
 `,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -33,6 +37,10 @@ it back with 'rooket up' or reclaim it with 'rooket down --delete-disks'.
 		liveUnknown := len(consulted) == 0
 		if liveUnknown {
 			fmt.Fprintln(os.Stderr, "warning: no queryable container engine; live status unknown")
+		}
+		vms, vmErr := vmLive()
+		if vmErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not ask libvirt about rooket's VMs (%v); their live status is unknown\n", vmErr)
 		}
 
 		root, stateNames, err := stateDirNames()
@@ -45,6 +53,27 @@ it back with 'rooket up' or reclaim it with 'rooket down --delete-disks'.
 		}
 		for n := range live {
 			if _, ok := hasState[n]; !ok {
+				hasState[n] = false
+			}
+		}
+		// An entry in the record of rooket's domains for a cluster with no
+		// state dir is a leftover, listed because prune removes it. vmLive
+		// leaves out both a domain that is gone, which is listed, and one that
+		// is not rooket's, which is not, so those it left out are asked again.
+		leftoverLive := map[string]string{}
+		if vmErr == nil {
+			recorded, _ := recordedDomains()
+			for _, n := range recorded {
+				if _, ok := hasState[n]; ok {
+					continue
+				}
+				if state, ok := vms[n]; ok {
+					leftoverLive[n] = vmLiveColumn(state, nil)
+				} else if p := probeDomain(os.Stderr, n); !p.foreign() {
+					leftoverLive[n] = vmLiveColumn(p.ownState(), p.err)
+				} else {
+					continue
+				}
 				hasState[n] = false
 			}
 		}
@@ -63,7 +92,11 @@ it back with 'rooket up' or reclaim it with 'rooket down --delete-disks'.
 		fmt.Fprintln(w, "NAME\tLIVE\tREGISTRY PORT\tSTATE DIR")
 		for _, n := range names {
 			liveCol := "-"
-			if liveUnknown {
+			if isVM(n) {
+				liveCol = vmLiveColumn(vms[n], vmErr)
+			} else if col, ok := leftoverLive[n]; ok {
+				liveCol = col
+			} else if liveUnknown {
 				liveCol = "?"
 			} else if engs := live[n]; len(engs) > 0 {
 				ss := make([]string, len(engs))
@@ -84,6 +117,20 @@ it back with 'rooket up' or reclaim it with 'rooket down --delete-disks'.
 		}
 		return w.Flush()
 	},
+}
+
+// vmLiveColumn is list's LIVE column for a VM cluster whose domain is in
+// state, given the error asking libvirt returned.
+func vmLiveColumn(state vm.State, err error) string {
+	switch {
+	case err != nil:
+		return "?"
+	case state == vm.Running:
+		return "vm"
+	case state == vm.Paused:
+		return "vm(paused)"
+	}
+	return "-"
 }
 
 func init() {

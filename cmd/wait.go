@@ -99,6 +99,7 @@ func waitForCluster(name string, timeout time.Duration, diag io.Writer) error {
 	}
 	w := readyWaiter{
 		kubectl:    waitKubectl,
+		off:        func() error { return vmOff(name) },
 		now:        time.Now,
 		sleep:      time.Sleep,
 		interval:   waitPollInterval,
@@ -114,7 +115,10 @@ func waitForCluster(name string, timeout time.Duration, diag io.Writer) error {
 // cluster and the clock only through its fields, so tests run it against
 // canned kubectl output on a clock that never really sleeps.
 type readyWaiter struct {
-	kubectl  func(ctx context.Context, args ...string) (string, error)
+	kubectl func(ctx context.Context, args ...string) (string, error)
+	// off returns an error once the cluster's VM no longer runs, which no
+	// wait brings back.
+	off      func() error
 	now      func() time.Time
 	sleep    func(time.Duration)
 	interval time.Duration
@@ -138,7 +142,13 @@ func (w readyWaiter) wait(name string, timeout time.Duration) error {
 	run.Fprintf(w.out, "==> waiting up to %s for cluster %q to be ready for clients\n", timeout, name)
 	var last []string
 	for {
-		unmet := unmetConditions(w.observe())
+		r := w.observe()
+		if r.phaseErr != nil {
+			if err := w.off(); err != nil {
+				return err
+			}
+		}
+		unmet := unmetConditions(r)
 		if len(unmet) == 0 {
 			run.Fprintf(w.out, "==> cluster %q is ready for clients after %s\n", name, fmtDur(w.now().Sub(start)))
 			return nil

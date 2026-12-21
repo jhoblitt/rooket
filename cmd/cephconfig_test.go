@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -563,6 +564,35 @@ func TestCephConfigCmdWarnsOnItsErrorStream(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "warning: the client.admin key is AES256KRB5") {
 		t.Errorf("the command's error stream got %q, want the key-type warning", errOut.String())
+	}
+}
+
+// The host reaches a VM cluster only through the ports its VM forwards, never
+// its nodes, so ceph-config refuses one by its record before it asks the
+// cluster, libvirt or the host anything, or writes anything.
+func TestCephConfigVMRefused(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBECONFIG", "")
+	f := newFakeHypervisor()
+	useFakeHypervisor(t, f)
+	if err := writeMode("c1", modeVM); err != nil {
+		t.Fatal(err)
+	}
+	writeKubeconfig(t, "c1")
+	out := filepath.Join(t.TempDir(), "ceph")
+	setCephConfigFlags(t, "c1", out)
+	calls := stubKubectl(t, hostNetworked(1))
+
+	err := cephConfigCmd.RunE(cephConfigCmd, nil)
+	if want := `cluster "c1" runs in a VM, where the host cannot reach the cluster's nodes`; err == nil || err.Error() != want {
+		t.Fatalf("ceph-config of a VM cluster = %v, want %q", err, want)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("ran %q against a VM cluster", *calls)
+	}
+	requireCalls(t, f)
+	if _, err := os.Stat(out); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("--out %s: %v, want it not created", out, err)
 	}
 }
 

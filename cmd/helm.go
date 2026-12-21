@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"os"
 	"os/exec"
 
@@ -43,7 +44,10 @@ $ROOKET_NAME, or the name derived from the enclosing rook clone's path.
 		c := exec.Command("helm", args...)
 		c.Env = append(os.Environ(), env...)
 		c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
-		return c.Run()
+		if err := c.Run(); err != nil {
+			return cmp.Or(vmNotServing(name), err)
+		}
+		return nil
 	},
 }
 
