@@ -1,0 +1,19 @@
+# Makes the directory where rooket's guest-side state lives, at every boot.
+# /root/.local/share/rooket links to it. It is on the data disk because the
+# disk images behind the OSDs are large, and that disk is empty on a VM's
+# first boot; until the directory exists the link dangles, and rooket fails.
+# sshd waits for it, so the host cannot run rooket before it is there. If the
+# data disk is missing or does not mount, this fails and sshd starts anyway;
+# the host checks the mount before it runs anything in the guest.
+[Unit]
+Description=rooket's state directory on the data disk
+RequiresMountsFor=/var/lib/containers
+Before=sshd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mkdir -p /var/lib/containers/rooket-state
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+# Keeps rooket's guard closing the guest's IPv6 gateway, which the guest
+# usually learns only after rooket-guard.service has loaded the rules.
+[Unit]
+Description=rooket's guard, following the IPv6 gateway
+After=rooket-guard.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/sbin/rooket-guard --follow
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
