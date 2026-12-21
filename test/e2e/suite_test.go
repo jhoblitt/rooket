@@ -45,9 +45,10 @@ var (
 	skipBlock   = envOr("ROOKET_SKIP_BLOCK", "true") == "true"
 	eng         = envOr("ROOKET_ENGINE", "podman") // engine for the suite's own container/kind calls
 
-	rooketBin string // built in BeforeSuite
-	kubeCtx   string // kind-<name>
-	stateDir  string // ~/.local/share/rooket/<name>
+	rooketBin   string   // built in BeforeSuite
+	kubeCtx     string   // kind-<name>
+	stateDir    string   // ~/.local/share/rooket/<name>
+	loopsBefore []string // the host's loop devices before any spec ran
 )
 
 func envOr(k, def string) string {
@@ -100,6 +101,12 @@ var _ = BeforeSuite(func() {
 	// 'rooket k', 'helm', and 'values' take no --name, and rooket refuses to
 	// guess a cluster, so they find the suite's through the environment.
 	Expect(os.Setenv("ROOKET_NAME", clusterName)).To(Succeed())
+
+	// A host can hold loop devices of its own, as a GitHub runner does for its
+	// snaps. The ones here before any up are not the bring-up's to answer for.
+	loops, lerr := attachedLoops(sysBlock)
+	Expect(lerr).NotTo(HaveOccurred(), "list the host's loop devices")
+	loopsBefore = loops
 
 	// rooket writes each cluster's kubeconfig under its own state dir, not
 	// ~/.kube/config; point the suite's kubectl/helm calls at it.
@@ -286,8 +293,8 @@ func kindNodeImageID() (string, error) {
 }
 
 // enginePrivileged runs script in a throwaway privileged container (with the
-// configured engine) that shares the host /dev, used to inspect loop devices
-// and disk state, and returns the script's stdout.
+// configured engine) that shares the host /dev, used to inspect disk state,
+// and returns the script's stdout.
 func enginePrivileged(script string) (string, error) {
 	img, err := kindNodeImageID()
 	if err != nil {

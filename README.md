@@ -582,7 +582,8 @@ Unit tests: `go test ./...`. The end-to-end suite
 and either `ROOK_DIR` (a rook checkout) or `ROOKET_ROOK_VERSION` (a released
 version, no checkout; specs that build or edit a checkout skip themselves in
 that mode). It drives a real `rooket up`/`down` and asserts one OSD per
-worker, no loop devices, a settled healthy cluster, RADOS I/O, CSI block-PVC
+worker, no loop device attached along the way, a settled healthy cluster,
+RADOS I/O, CSI block-PVC
 provisioning and reclaim, krbd-mounted RBD I/O, CephFS-PVC I/O, the
 `list`/`kubectl`/`kubeconfig`/`prune` surfaces,
 registry-port reuse across re-ups, `down --all` ownership scoping against a
