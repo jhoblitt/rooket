@@ -6,6 +6,7 @@
 package registry
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -41,6 +42,9 @@ type Config struct {
 	Name string
 	// HostPort is the port bound on the host (e.g. 5001).
 	HostPort int
+	// ListenAddr is the host address the port is published on; empty means
+	// 127.0.0.1.
+	ListenAddr string
 	// Network is the container network to attach the registry to (e.g. "kind")
 	// so cluster nodes can reach the registry by name.
 	Network string
@@ -58,11 +62,15 @@ func ContainerName(clusterName string) string {
 // registry — no sync section, which would turn it into a second mirror
 // shadowing the shared cache — that also accepts the Docker schema-2
 // manifests docker engines push, and garbage-collects the blobs each
-// same-tag re-push orphans.
-func GenerateConfig() ([]byte, error) {
+// same-tag re-push orphans. With commit, a push is on the disk when it ends: a
+// VM forced off, or a guest that crashes, moments after one that is not leaves
+// the repository's index empty, and zot then refuses every later push to it.
+// Changing the config recreates a registry and drops its images, so only a new
+// kind of registry, not every cluster's, asks for it.
+func GenerateConfig(commit bool) ([]byte, error) {
 	cfg := zot.Config{
 		DistSpecVersion: zot.DistSpecVersion,
-		Storage:         zot.Storage{RootDirectory: zot.StoragePath, GC: true},
+		Storage:         zot.Storage{RootDirectory: zot.StoragePath, GC: true, Commit: commit},
 		// The listener binds all interfaces because cluster nodes connect
 		// over the kind network; loopback-only exposure on the host side is
 		// the port mapping's job.
@@ -114,10 +122,11 @@ func lookup(out io.Writer, eng engine.Engine, name string, psFlags ...string) (b
 // zot exits at startup on an enforcing host. The option is inert where SELinux
 // is disabled and is understood by both engines.
 func runArgs(cfg Config, configSum string) []string {
+	listen := cmp.Or(cfg.ListenAddr, "127.0.0.1")
 	args := []string{
 		"run", "-d",
 		"--restart=always",
-		"-p", fmt.Sprintf("127.0.0.1:%d:%d", cfg.HostPort, zot.InternalPort),
+		"-p", fmt.Sprintf("%s:%d:%d", listen, cfg.HostPort, zot.InternalPort),
 		"-v", cfg.HostConfigPath + ":" + zot.ConfigPath + ":ro,z",
 		"--label", ConfigLabel + "=" + configSum,
 		"--name", cfg.Name,

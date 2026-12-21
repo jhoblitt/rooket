@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/jhoblitt/rooket/internal/engine"
@@ -54,9 +55,12 @@ var Upstreams = []string{
 type Config struct {
 	// Engine is the container engine (podman or docker) that runs the cache.
 	Engine engine.Engine
-	// Network is the container network to attach to. kind's podman provider
-	// hardcodes "kind" (const fixedNetworkName) and never removes it, so one
-	// cache on that network is reachable by name from every cluster's nodes.
+	// Network is the container network a new cache is attached to, if that
+	// network exists. kind's podman provider hardcodes "kind" (const
+	// fixedNetworkName) and never removes it, so one cache on that network is
+	// reachable by name from every cluster's nodes. A host that has only run
+	// VM clusters has no such network yet; EnsureOnNetwork attaches the cache
+	// once it does.
 	Network string
 	// HostConfigPath is the generated zot config on the host, bind-mounted read-only.
 	HostConfigPath string
@@ -106,17 +110,24 @@ func GenerateConfig() ([]byte, error) {
 
 // Exists returns true if the cache container already exists (running or stopped).
 func Exists(out io.Writer, eng engine.Engine) bool {
+	found, _ := lookup(out, eng)
+	return found
+}
+
+// lookup is Exists for a caller that must tell a cache that is not there from
+// an engine that could not say.
+func lookup(out io.Writer, eng engine.Engine) (bool, error) {
 	res, err := run.OutputTo(out, eng.String(), "ps", "-a",
 		"--filter", "name=^"+ContainerName+"$", "--format", "{{.Names}}")
 	if err != nil {
-		return false
+		return false, err
 	}
 	for line := range strings.SplitSeq(res, "\n") {
 		if strings.TrimSpace(line) == ContainerName {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // runArgs renders the engine arguments that create the cache container.
@@ -152,9 +163,8 @@ func containerImage(out io.Writer, eng engine.Engine) (string, error) {
 }
 
 // Create starts the cache container if it does not already exist, replacing
-// one built from a different zot image. Like the per-cluster registry it must
-// be created after a kind cluster exists, so that cfg.Network is present to
-// attach to.
+// one built from a different zot image. A container it creates is attached to
+// cfg.Network if that network exists.
 //
 // The image check makes a moved pin reach a host that already has a cache;
 // nothing else here would ever replace that container. Its cost is that two
@@ -206,12 +216,92 @@ func Create(out io.Writer, cfg Config) error {
 			run.Fprintf(out, "cache container %q went away while starting it; creating it\n", ContainerName)
 		}
 	}
+	// A network that cannot be looked up is asked for anyway: refusing to
+	// create could leave no cache after an outdated one was removed, and a run
+	// onto a network that is missing fails on its own.
+	if cfg.Network != "" {
+		if exists, err := networkExists(cfg.Engine, cfg.Network); err == nil && !exists {
+			cfg.Network = ""
+		}
+	}
 	err := run.CmdTo(out, cfg.Engine.String(), runArgs(cfg)...)
 	if err != nil && Exists(out, cfg.Engine) {
 		run.Fprintf(out, "cache container %q was created concurrently; using it\n", ContainerName)
 		return nil
 	}
 	return err
+}
+
+// networkExists reports whether the engine has a network of exactly this name.
+// It is asked quietly, as attached is: a kind run prints what it printed
+// before the network could be missing.
+func networkExists(eng engine.Engine, name string) (bool, error) {
+	res, err := run.OutputTo(io.Discard, eng.String(), "network", "ls",
+		"--filter", "name=^"+name+"$", "--format", "{{.Name}}")
+	if err != nil {
+		return false, err
+	}
+	for line := range strings.SplitSeq(res, "\n") {
+		if strings.TrimSpace(line) == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// networksFormat renders the names of the networks a container is attached
+// to. Both engines describe a container's networks as a map keyed by name.
+const networksFormat = "{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{end}}"
+
+// attached reports whether the cache container is attached to network, asked
+// quietly.
+func attached(eng engine.Engine, network string) (bool, error) {
+	res, err := run.OutputTo(io.Discard, eng.String(), "inspect", "-f", networksFormat, ContainerName)
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(strings.Fields(res), network), nil
+}
+
+// EnsureOnNetwork attaches the cache container to network if both exist and
+// the cache is not on it already. A cache created before kind created its
+// network, as a VM cluster's is on a host that has never run a kind cluster,
+// is otherwise unreachable from every kind cluster's nodes.
+//
+// The container is attached where it runs, never re-created: every cluster on
+// the host shares it, and some may be pulling through it now.
+func EnsureOnNetwork(out io.Writer, eng engine.Engine, network string) error {
+	on, err := attached(eng, network)
+	if err != nil {
+		// A concurrent run re-creating the cache for a changed config or image
+		// removes it for a moment, and creates it on the network if there is
+		// one. Calling that a failure would leave this run's cluster never
+		// wired to the cache.
+		if there, lookErr := lookup(io.Discard, eng); lookErr == nil && !there {
+			return nil
+		}
+		return fmt.Errorf("read the networks of cache container %s: %w", ContainerName, err)
+	}
+	if on {
+		return nil
+	}
+	exists, err := networkExists(eng, network)
+	if err != nil {
+		return fmt.Errorf("look for network %s: %w", network, err)
+	}
+	if !exists {
+		return nil
+	}
+	run.Fprintf(out, "attaching cache container %q to network %s\n", ContainerName, network)
+	err = run.CmdTo(out, eng.String(), "network", "connect", network, ContainerName)
+	if err == nil {
+		return nil
+	}
+	// A concurrent run attaching it first makes the engine refuse this one.
+	if on, checkErr := attached(eng, network); checkErr == nil && on {
+		return nil
+	}
+	return fmt.Errorf("attach cache container %s to network %s: %w", ContainerName, network, err)
 }
 
 // RemoveContainer removes the cache container but keeps VolumeName, so a

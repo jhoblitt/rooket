@@ -65,7 +65,7 @@ func TestWriteRegistryConfigReplacesRatherThanTruncates(t *testing.T) {
 	}
 	defer mounted.Close()
 
-	got, changed, err := writeRegistryConfig("alpha")
+	got, changed, err := writeRegistryConfig("alpha", false)
 	if err != nil {
 		t.Fatalf("writeRegistryConfig: %v", err)
 	}
@@ -111,10 +111,10 @@ func TestWriteRegistryConfigReplacesRatherThanTruncates(t *testing.T) {
 func TestWriteRegistryConfigUnchangedIsNotAChange(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
-	if _, _, err := writeRegistryConfig("alpha"); err != nil {
+	if _, _, err := writeRegistryConfig("alpha", false); err != nil {
 		t.Fatalf("first write: %v", err)
 	}
-	_, changed, err := writeRegistryConfig("alpha")
+	_, changed, err := writeRegistryConfig("alpha", false)
 	if err != nil {
 		t.Fatalf("second write: %v", err)
 	}

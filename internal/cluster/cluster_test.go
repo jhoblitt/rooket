@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -172,5 +173,117 @@ func TestGenerateConfigNoUdevWithoutDisks(t *testing.T) {
 	}
 	if strings.Contains(string(out), "/run/udev") {
 		t.Errorf("did not expect /run/udev mount when no worker has disks; got:\n%s", out)
+	}
+}
+
+func TestGenerateConfigAPIServerPort(t *testing.T) {
+	type apiConfig struct {
+		Networking *struct {
+			IPFamily         string `yaml:"ipFamily"`
+			PodSubnet        string `yaml:"podSubnet"`
+			ServiceSubnet    string `yaml:"serviceSubnet"`
+			APIServerAddress string `yaml:"apiServerAddress"`
+			APIServerPort    int    `yaml:"apiServerPort"`
+		} `yaml:"networking"`
+		Patches    []string `yaml:"kubeadmConfigPatches"`
+		Containerd []string `yaml:"containerdConfigPatches"`
+		Nodes      []struct {
+			Role string `yaml:"role"`
+		} `yaml:"nodes"`
+	}
+	render := func(t *testing.T, family IPFamily, port int) apiConfig {
+		t.Helper()
+		out, err := GenerateConfig(Config{Name: "rook", Workers: 2, IPFamily: family, APIServerPort: port})
+		if err != nil {
+			t.Fatalf("GenerateConfig(%q): %v", family, err)
+		}
+		var got apiConfig
+		if err := yaml.Unmarshal(out, &got); err != nil {
+			t.Fatalf("GenerateConfig(%q) rendered YAML that does not parse: %v\n%s", family, err, out)
+		}
+		if len(got.Nodes) != 3 {
+			t.Fatalf("GenerateConfig(%q) rendered %d nodes, want 3:\n%s", family, len(got.Nodes), out)
+		}
+		return got
+	}
+
+	for _, family := range []IPFamily{IPv4, DualStack, DualStackIPv6} {
+		t.Run(string(family), func(t *testing.T) {
+			base := render(t, family, 0)
+			got := render(t, family, 6443)
+			if got.Networking == nil {
+				t.Fatal("no networking block")
+			}
+			if got.Networking.APIServerAddress != "0.0.0.0" || got.Networking.APIServerPort != 6443 {
+				t.Errorf("apiServerAddress/Port = %q/%d, want 0.0.0.0/6443",
+					got.Networking.APIServerAddress, got.Networking.APIServerPort)
+			}
+			if base.Networking != nil {
+				if got.Networking.IPFamily != base.Networking.IPFamily ||
+					got.Networking.PodSubnet != base.Networking.PodSubnet ||
+					got.Networking.ServiceSubnet != base.Networking.ServiceSubnet {
+					t.Errorf("family keys changed: got %+v, want %+v", *got.Networking, *base.Networking)
+				}
+			}
+			const sync = "[plugins.\"io.containerd.grpc.v1.cri\"]\n  image_pull_with_sync_fs = true"
+			if len(got.Containerd) != 1 || !strings.Contains(got.Containerd[0], sync) {
+				t.Errorf("containerd patches = %q, want the nodes to flush the images they pull", got.Containerd)
+			}
+			if len(got.Patches) != 1 {
+				t.Fatalf("kubeadmConfigPatches has %d entries, want 1: %q", len(got.Patches), got.Patches)
+			}
+			var patch struct {
+				Kind      string `yaml:"kind"`
+				APIServer struct {
+					CertSANs []string `yaml:"certSANs"`
+				} `yaml:"apiServer"`
+			}
+			if err := yaml.Unmarshal([]byte(got.Patches[0]), &patch); err != nil {
+				t.Fatalf("patch does not parse: %v\n%s", err, got.Patches[0])
+			}
+			if patch.Kind != "ClusterConfiguration" {
+				t.Errorf("patch kind = %q, want ClusterConfiguration", patch.Kind)
+			}
+			if want := []string{"127.0.0.1", "localhost", "0.0.0.0"}; !slices.Equal(patch.APIServer.CertSANs, want) {
+				t.Errorf("certSANs = %q, want %q", patch.APIServer.CertSANs, want)
+			}
+		})
+	}
+}
+
+// The expected bytes were captured from GenerateConfig before APIServerPort
+// existed.
+func TestGenerateConfigDefaultUnchanged(t *testing.T) {
+	const head = `kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+- |-
+  [plugins."io.containerd.grpc.v1.cri".registry]
+    config_path = "/etc/containerd/certs.d"
+`
+	const tail = `nodes:
+- role: control-plane
+- role: worker
+- role: worker
+`
+	want := map[IPFamily]string{
+		IPv4: head + tail,
+		DualStack: head + `networking:
+  ipFamily: dual
+` + tail,
+		DualStackIPv6: head + `networking:
+  ipFamily: dual
+  podSubnet: "fd00:10:244::/56,10.244.0.0/16"
+  serviceSubnet: "fd00:10:96::/112,10.96.0.0/16"
+` + tail,
+	}
+	for family, w := range want {
+		out, err := GenerateConfig(Config{Name: "rook", Workers: 2, IPFamily: family, APIServerPort: 0})
+		if err != nil {
+			t.Fatalf("GenerateConfig(%q): %v", family, err)
+		}
+		if string(out) != w {
+			t.Errorf("GenerateConfig(%q) changed:\n got:\n%s\nwant:\n%s", family, out, w)
+		}
 	}
 }
