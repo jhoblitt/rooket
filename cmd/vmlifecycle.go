@@ -61,7 +61,7 @@ type hypervisor interface {
 	MemorySaved(w io.Writer, cluster string) (bool, error)
 	AvailableMiB() (int, error)
 	ResidentMiB(w io.Writer, cluster string) (int, error) // 0 for a VM that is not running
-	Dial(ctx context.Context, addr, keyPath, knownHostPath string) (guestConn, error)
+	Dial(ctx context.Context, addr, keyPath, knownHostPath, consolePath string) (guestConn, error)
 }
 
 var hv hypervisor = libvirtHypervisor{} // the real one; tests replace it
@@ -270,7 +270,7 @@ func vmEnsureRunning(ctx context.Context, out io.Writer, name string, size vmSiz
 	w := watchVM(ctx, name)
 	defer func() { err = w.stop(err) }()
 	dialCtx, cancel := context.WithTimeout(w.ctx, vmDialLimit)
-	g, err := hv.Dial(dialCtx, addr, files.key, files.knownHost)
+	g, err := hv.Dial(dialCtx, addr, files.key, files.knownHost, files.console)
 	cancel()
 	if errors.Is(err, context.DeadlineExceeded) {
 		return nil, vmNoAnswer(name, addr, files.console, err)
@@ -659,7 +659,7 @@ func vmAnswersBriefly(ctx context.Context, out io.Writer, name string, state vm.
 	run.Fprintf(out, "==> the VM of cluster %q has never been logged in to; giving it %s to answer on %s\n", name, vmBriefDialLimit, addr)
 	dialCtx, cancel := context.WithTimeout(ctx, vmBriefDialLimit)
 	defer cancel()
-	g, err := hv.Dial(dialCtx, addr, files.key, files.knownHost)
+	g, err := hv.Dial(dialCtx, addr, files.key, files.knownHost, files.console)
 	if err == nil {
 		g.Close()
 		return true, nil

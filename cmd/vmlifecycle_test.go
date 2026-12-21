@@ -101,7 +101,7 @@ type fakeDisk struct {
 }
 
 type fakeDial struct {
-	addr, keyPath, knownHostPath string
+	addr, keyPath, knownHostPath, consolePath string
 	// limit is how long the dial's context had left when Dial was called,
 	// or 0 when it had no deadline.
 	limit time.Duration
@@ -357,7 +357,7 @@ func (f *fakeHypervisor) ResidentMiB(_ io.Writer, cluster string) (int, error) {
 	return f.residentMiB[cluster], nil
 }
 
-func (f *fakeHypervisor) Dial(ctx context.Context, addr, keyPath, knownHostPath string) (guestConn, error) {
+func (f *fakeHypervisor) Dial(ctx context.Context, addr, keyPath, knownHostPath, consolePath string) (guestConn, error) {
 	if err := f.called("dial"); err != nil {
 		return nil, err
 	}
@@ -372,7 +372,7 @@ func (f *fakeHypervisor) Dial(ctx context.Context, addr, keyPath, knownHostPath 
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.dials = append(f.dials, fakeDial{addr: addr, keyPath: keyPath, knownHostPath: knownHostPath, limit: limit})
+	f.dials = append(f.dials, fakeDial{addr: addr, keyPath: keyPath, knownHostPath: knownHostPath, consolePath: consolePath, limit: limit})
 	if f.guest == nil {
 		return nil, errors.New("fakeHypervisor.Dial: the test set no guest (fakeHypervisor.guest) to connect to")
 	}
@@ -632,8 +632,8 @@ func TestVMEnsureRunningFirstTime(t *testing.T) {
 		t.Fatalf("dialled %d times, want 1", len(f.dials))
 	}
 	d := f.dials[0]
-	if d.addr != "127.0.0.1:2201" || d.keyPath != files.key || d.knownHostPath != files.knownHost {
-		t.Errorf("dialled %+v, want 127.0.0.1:2201 with %s and %s", d, files.key, files.knownHost)
+	if d.addr != "127.0.0.1:2201" || d.keyPath != files.key || d.knownHostPath != files.knownHost || d.consolePath != files.console {
+		t.Errorf("dialled %+v, want 127.0.0.1:2201 with %s, %s and %s", d, files.key, files.knownHost, files.console)
 	}
 	if d.limit <= 0 || d.limit > 120*time.Second {
 		t.Errorf("the dial was given %v, want a limit of at most 120s", d.limit)

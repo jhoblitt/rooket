@@ -782,13 +782,12 @@ func (h *bakeHost) prepare(t *testing.T, ctx context.Context) (string, error) {
 			continue
 		}
 		h.booted = true
-		if h.console != "" {
-			if err := os.WriteFile(d.Console.Path, []byte(h.console), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
+		console := h.console
 		if !h.silent {
-			startFakeSSHD(t, h.addr, d.authorizedKey(), h.serve)
+			console += printHostKey(startFakeSSHD(t, h.addr, d.authorizedKey(), h.serve))
+		}
+		if err := os.WriteFile(d.Console.Path, []byte(console), 0o644); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -96,8 +97,8 @@ func TestDomainXMLEscapes(t *testing.T) {
 	if !bytes.Contains(b, []byte("a&lt;&amp;&gt;b")) || bytes.Contains(b, []byte("a<&>b")) {
 		t.Errorf("the key comment is not escaped:\n%s", b)
 	}
-	if want := "io.systemd.credential:ssh.authorized_keys.root=" + d.AuthorizedKey; len(p.Entries) != 1 || p.Entries[0] != want {
-		t.Errorf("OEM strings = %q, want [%q]", p.Entries, want)
+	if want := []string{"io.systemd.credential:ssh.authorized_keys.root=" + d.AuthorizedKey, hostKeyCredential()}; !slices.Equal(p.Entries, want) {
+		t.Errorf("OEM strings = %q, want %q", p.Entries, want)
 	}
 	if len(p.Disks) == 0 || p.Disks[0].Source.File != d.RootDisk {
 		t.Errorf("root disk reads back as %+v, want %q", p.Disks, d.RootDisk)

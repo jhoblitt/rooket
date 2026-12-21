@@ -165,14 +165,19 @@ func (c *Client) keepAlive(interval, limit time.Duration) {
 }
 
 // Dial connects as root with the key at keyPath, retrying until ctx ends.
-// The guest's host key is trusted on first use and written to knownHostPath;
-// when that file exists, a different host key is an error.
-func Dial(ctx context.Context, addr, keyPath, knownHostPath string) (*Client, error) {
-	return dial(ctx, addr, keyPath, knownHostPath, attemptLimit)
+//
+// Only the guest's own host key is accepted: the one recorded at
+// knownHostPath, or, while there is none, the one the guest printed on its
+// console, logged at consolePath, which is recorded once a login with it
+// succeeds. Until one of them is known nothing is sent to addr: it is a
+// loopback port, which any user of the host could be listening on while the
+// VM is not.
+func Dial(ctx context.Context, addr, keyPath, knownHostPath, consolePath string) (*Client, error) {
+	return dial(ctx, addr, keyPath, knownHostPath, consolePath, attemptLimit)
 }
 
 // dial is Dial with each attempt limited to limit.
-func dial(ctx context.Context, addr, keyPath, knownHostPath string, limit time.Duration) (*Client, error) {
+func dial(ctx context.Context, addr, keyPath, knownHostPath, consolePath string, limit time.Duration) (*Client, error) {
 	signer, err := readLoginKey(keyPath)
 	if err != nil {
 		return nil, err
@@ -181,20 +186,30 @@ func dial(ctx context.Context, addr, keyPath, knownHostPath string, limit time.D
 	if err != nil {
 		return nil, err
 	}
+	want := pinned
 	for {
-		conn, hostKey, err := dialOnce(ctx, limit, addr, signer, pinned, knownHostPath)
+		var err error
+		if want == nil {
+			want, err = consoleHostKey(consolePath)
+		}
+		var conn *ssh.Client
+		if err == nil {
+			conn, err = dialOnce(ctx, limit, addr, signer, want)
+		}
 		if err == nil {
 			if pinned == nil {
-				if err := writeHostKey(knownHostPath, hostKey); err != nil {
+				if err := writeHostKey(knownHostPath, want); err != nil {
 					conn.Close()
 					return nil, err
 				}
 			}
 			return newClient(conn, aliveInterval, aliveLimit), nil
 		}
-		var changed *hostKeyChangedError
-		if errors.As(err, &changed) {
-			return nil, fmt.Errorf("connecting to the guest at %s: %w", addr, changed)
+		if errors.Is(err, errWrongHostKey) {
+			if pinned != nil {
+				return nil, fmt.Errorf("connecting to the guest at %s: %w recorded in %s; delete that file if the guest was rebuilt", addr, errWrongHostKey, knownHostPath)
+			}
+			return nil, fmt.Errorf("connecting to the guest at %s: %w the guest printed in its console log %s; something else may be answering on that port", addr, errWrongHostKey, consolePath)
 		}
 		select {
 		case <-ctx.Done():
@@ -207,10 +222,13 @@ func dial(ctx context.Context, addr, keyPath, knownHostPath string, limit time.D
 	}
 }
 
-// dialOnce makes one attempt at connecting, given at most limit, and returns
-// the host key the guest presented.
-func dialOnce(ctx context.Context, limit time.Duration, addr string, signer ssh.Signer, pinned ssh.PublicKey, knownHostPath string) (*ssh.Client, ssh.PublicKey, error) {
-	var presented atomic.Pointer[ssh.PublicKey]
+// errWrongHostKey is whatever answered presenting a host key other than the
+// guest's. Its text runs on into where the guest's key was read.
+var errWrongHostKey = errors.New("its host key is not the one")
+
+// dialOnce makes one attempt at connecting, given at most limit, to a guest
+// whose host key is want.
+func dialOnce(ctx context.Context, limit time.Duration, addr string, signer ssh.Signer, want ssh.PublicKey) (*ssh.Client, error) {
 	cfg := &ssh.ClientConfig{
 		User: "root",
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
@@ -218,10 +236,9 @@ func dialOnce(ctx context.Context, limit time.Duration, addr string, signer ssh.
 		// every dial, whatever order the ssh package comes to prefer them in.
 		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
-			if pinned != nil && !bytes.Equal(key.Marshal(), pinned.Marshal()) {
-				return &hostKeyChangedError{path: knownHostPath}
+			if !bytes.Equal(key.Marshal(), want.Marshal()) {
+				return errWrongHostKey
 			}
-			presented.Store(&key)
 			return nil
 		},
 	}
@@ -230,7 +247,7 @@ func dialOnce(ctx context.Context, limit time.Duration, addr string, signer ssh.
 	var d net.Dialer
 	conn, err := d.DialContext(attempt, "tcp", addr)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	// The handshake takes no context: closing the connection is what ends it
 	// when the attempt ends. stop disarms that before the deferred cancel, so
@@ -242,22 +259,14 @@ func dialOnce(ctx context.Context, limit time.Duration, addr string, signer ssh.
 			sc.Close()
 		}
 		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+			return nil, ctx.Err()
 		}
-		return nil, nil, fmt.Errorf("no answer within %v", limit)
+		return nil, fmt.Errorf("no answer within %v", limit)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return ssh.NewClient(sc, chans, reqs), *presented.Load(), nil
-}
-
-// hostKeyChangedError is a guest presenting a host key other than the one
-// recorded for it.
-type hostKeyChangedError struct{ path string }
-
-func (e *hostKeyChangedError) Error() string {
-	return fmt.Sprintf("its host key is not the one recorded in %s; delete that file if the guest was rebuilt", e.path)
+	return ssh.NewClient(sc, chans, reqs), nil
 }
 
 // readHostKey returns the guest's host key recorded at path, or nil when none

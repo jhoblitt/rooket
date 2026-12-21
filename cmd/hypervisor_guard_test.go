@@ -132,7 +132,7 @@ func (h guardHypervisor) CreateDisk(io.Writer, string, int) error { h.refuse("Cr
 
 func (h guardHypervisor) AvailableMiB() (int, error) { h.refuse("AvailableMiB"); return 0, nil }
 
-func (h guardHypervisor) Dial(context.Context, string, string, string) (guestConn, error) {
+func (h guardHypervisor) Dial(context.Context, string, string, string, string) (guestConn, error) {
 	h.refuse("Dial")
 	return nil, nil
 }

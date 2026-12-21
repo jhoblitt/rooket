@@ -374,8 +374,12 @@ is returned to the host, and the guest trims after it zaps; without that, a
 zapped OSD image keeps its blocks on the host. Neither was tested.
 
 **Login.** A key pair per cluster, kept in the state directory with owner-only
-permissions, and a record of the guest's host key kept beside it. The user's
-own SSH configuration plays no part.
+permissions, and a record of the guest's host key kept beside it. The host key
+is not trusted on first use: the forwarded port is on loopback, where another
+user of the host could be listening while the VM is not. The guest prints its
+public host key on its serial console before sshd listens, and the host takes
+the key from that log, which only the user can write. The user's own SSH
+configuration plays no part.
 
 **Size.** 8 vCPU and 16 GiB by default, both flags. At rooket's default of
 three workers

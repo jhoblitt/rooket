@@ -181,8 +181,8 @@ func (libvirtHypervisor) ResidentMiB(w io.Writer, cluster string) (int, error) {
 	return vm.ResidentMiB(w, cluster)
 }
 
-func (libvirtHypervisor) Dial(ctx context.Context, addr, keyPath, knownHostPath string) (guestConn, error) {
-	c, err := vm.Dial(ctx, addr, keyPath, knownHostPath)
+func (libvirtHypervisor) Dial(ctx context.Context, addr, keyPath, knownHostPath, consolePath string) (guestConn, error) {
+	c, err := vm.Dial(ctx, addr, keyPath, knownHostPath, consolePath)
 	if err != nil {
 		// A nil *vm.Client in the interface would not compare equal to nil.
 		return nil, err

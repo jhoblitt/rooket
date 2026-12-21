@@ -403,7 +403,7 @@ func dialRunningVM(ctx context.Context, out io.Writer, name string) (guestConn, 
 	w := watchVM(ctx, name)
 	dialCtx, cancel := context.WithTimeout(w.ctx, vmDialLimit)
 	defer cancel()
-	g, err := hv.Dial(dialCtx, net.JoinHostPort("127.0.0.1", strconv.Itoa(r.SSHPort)), files.key, files.knownHost)
+	g, err := hv.Dial(dialCtx, net.JoinHostPort("127.0.0.1", strconv.Itoa(r.SSHPort)), files.key, files.knownHost, files.console)
 	if err != nil {
 		return nil, w.stop(fmt.Errorf("reaching the VM of cluster %q: %w", name, err))
 	}

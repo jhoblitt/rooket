@@ -309,7 +309,7 @@ func bake(ctx context.Context, w io.Writer, stock, tools, path string, sshPort i
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, bakeDialLimit)
-	c, err := Dial(dialCtx, net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), keyPath, knownHost)
+	c, err := Dial(dialCtx, net.JoinHostPort("127.0.0.1", strconv.Itoa(sshPort)), keyPath, knownHost, console)
 	cancel()
 	if err != nil {
 		return withConsole(err, console)

@@ -42,17 +42,29 @@ type fakeSSHD struct {
 // for every handler to return, so a handler must return once its input ends.
 func startFakeSSHD(t *testing.T, addr, authorizedKey string, handle execHandler) *fakeSSHD {
 	t.Helper()
+	return startFakeSSHDWithKey(t, addr, authorizedKey, newHostKey(t), handle)
+}
+
+// newHostKey makes a host key for a guest.
+func newHostKey(t *testing.T) ssh.Signer {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer
+}
+
+// startFakeSSHDWithKey is startFakeSSHD with the guest's host key given.
+func startFakeSSHDWithKey(t *testing.T, addr, authorizedKey string, hostSigner ssh.Signer, handle execHandler) *fakeSSHD {
+	t.Helper()
 	allowed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(authorizedKey))
 	if err != nil {
 		t.Fatalf("parse the authorized key: %v", err)
-	}
-	_, hostPriv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
-	if err != nil {
-		t.Fatal(err)
 	}
 	cfg := &ssh.ServerConfig{
 		PublicKeyCallback: func(md ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -238,13 +250,30 @@ func newLoginKey(t *testing.T) (keyPath, authorizedKey string) {
 	return keyPath, authorizedKey
 }
 
-// dialTest dials addr as Dial does for a new guest, with nothing recorded of
-// its host key, and closes the client when the test ends.
-func dialTest(t *testing.T, addr, keyPath string) *Client {
+// printHostKey is what guest's sshd prints on its console as it starts.
+func printHostKey(guest *fakeSSHD) string {
+	return "\r\n" + hostKeyMark + authorizedLine(guest.hostKey) + " root@localhost\r\n"
+}
+
+// consoleOf returns the path of a console log on which guest has printed its
+// host key.
+func consoleOf(t *testing.T, guest *fakeSSHD) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "console.log")
+	if err := os.WriteFile(path, []byte(printHostKey(guest)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// dialTest dials addr, where guest answers, as Dial does for a new guest,
+// with nothing recorded of its host key, and closes the client when the test
+// ends.
+func dialTest(t *testing.T, addr, keyPath string, guest *fakeSSHD) *Client {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	c, err := Dial(ctx, addr, keyPath, filepath.Join(t.TempDir(), "known_host"))
+	c, err := Dial(ctx, addr, keyPath, filepath.Join(t.TempDir(), "known_host"), consoleOf(t, guest))
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -364,14 +393,15 @@ func TestAuthorizedKeyRefusesWhatIsNotAKey(t *testing.T) {
 	}
 }
 
-func TestDialTrustsOnFirstUseThenPins(t *testing.T) {
+func TestDialTakesTheConsolesKeyThenPins(t *testing.T) {
 	keyPath, authKey := newLoginKey(t)
 	known := filepath.Join(t.TempDir(), "known_host")
 	first := startFakeSSHD(t, "127.0.0.1:0", authKey, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	c, err := Dial(ctx, first.addr, keyPath, known)
+	console := consoleOf(t, first)
+	c, err := Dial(ctx, first.addr, keyPath, known, console)
 	if err != nil {
 		t.Fatalf("first Dial: %v", err)
 	}
@@ -380,7 +410,11 @@ func TestDialTrustsOnFirstUseThenPins(t *testing.T) {
 		t.Fatalf("recorded host key %s, want the guest's %s", ssh.FingerprintSHA256(got), ssh.FingerprintSHA256(first.hostKey))
 	}
 
-	c, err = Dial(ctx, first.addr, keyPath, known)
+	// What is recorded is enough: the console log starts again at each boot.
+	if err := os.Remove(console); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Dial(ctx, first.addr, keyPath, known, console)
 	if err != nil {
 		t.Fatalf("Dial to the guest whose key is recorded: %v", err)
 	}
@@ -389,7 +423,7 @@ func TestDialTrustsOnFirstUseThenPins(t *testing.T) {
 	second := startFakeSSHD(t, "127.0.0.1:0", authKey, nil)
 	shortCtx, cancelShort := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancelShort()
-	_, err = Dial(shortCtx, second.addr, keyPath, known)
+	_, err = Dial(shortCtx, second.addr, keyPath, known, consoleOf(t, second))
 	switch {
 	case err == nil:
 		t.Fatal("Dial to a guest with another host key succeeded, want an error")
@@ -407,19 +441,23 @@ func TestDialRetriesUntilServerAppears(t *testing.T) {
 	keyPath, authKey := newLoginKey(t)
 	known := filepath.Join(t.TempDir(), "known_host")
 	addr := freeAddr(t)
+	console := filepath.Join(t.TempDir(), "console.log")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	dialed := make(chan error, 1)
 	go func() {
-		c, err := Dial(ctx, addr, keyPath, known)
+		c, err := Dial(ctx, addr, keyPath, known, console)
 		if err == nil {
 			c.Close()
 		}
 		dialed <- err
 	}()
 	time.Sleep(500 * time.Millisecond)
-	startFakeSSHD(t, addr, authKey, nil)
+	guest := startFakeSSHD(t, addr, authKey, nil)
+	if err := os.WriteFile(console, []byte(printHostKey(guest)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := <-dialed; err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -432,6 +470,8 @@ func TestDialAbandonsAnAttemptNobodyAnswers(t *testing.T) {
 	keyPath, authKey := newLoginKey(t)
 	known := filepath.Join(t.TempDir(), "known_host")
 	addr := freeAddr(t)
+	hostKey := newHostKey(t)
+	console := consoleOf(t, &fakeSSHD{hostKey: hostKey.PublicKey()})
 	silent, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
@@ -446,7 +486,7 @@ func TestDialAbandonsAnAttemptNobodyAnswers(t *testing.T) {
 	result := make(chan dialed, 1)
 	start := time.Now()
 	go func() {
-		c, err := dial(ctx, addr, keyPath, known, limit)
+		c, err := dial(ctx, addr, keyPath, known, console, limit)
 		result <- dialed{c, err}
 	}()
 	// The first attempt is accepted and never answered; the guest's sshd
@@ -460,7 +500,7 @@ func TestDialAbandonsAnAttemptNobodyAnswers(t *testing.T) {
 	}
 	defer first.Close()
 	silent.Close()
-	startFakeSSHD(t, addr, authKey, func(_ string, _ io.Reader, _, _ io.Writer, exit func(int)) {
+	startFakeSSHDWithKey(t, addr, authKey, hostKey, func(_ string, _ io.Reader, _, _ io.Writer, exit func(int)) {
 		time.Sleep(3 * limit)
 		exit(0)
 	})
@@ -485,7 +525,7 @@ func TestDialStopsWithContext(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	_, err := Dial(ctx, freeAddr(t), keyPath, known)
+	_, err := Dial(ctx, freeAddr(t), keyPath, known, filepath.Join(t.TempDir(), "console.log"))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Dial error = %v, want one wrapping %v", err, context.DeadlineExceeded)
 	}
@@ -513,7 +553,7 @@ func TestRunReportsTheSignalThatKilledACommand(t *testing.T) {
 			sshd := startFakeSSHD(t, "127.0.0.1:0", authKey, func(_ string, _ io.Reader, _, _ io.Writer, exit func(int)) {
 				exit(tc.status)
 			})
-			c := dialTest(t, sshd.addr, keyPath)
+			c := dialTest(t, sshd.addr, keyPath, sshd)
 
 			err := c.Run(t.Context(), "rooket up", io.Discard, io.Discard)
 			ee, ok := errors.AsType[*ExitError](err)
@@ -539,7 +579,7 @@ func TestRunStreamsAndReportsExit(t *testing.T) {
 				io.WriteString(stderr, "to stderr")
 				exit(status)
 			})
-			c := dialTest(t, sshd.addr, keyPath)
+			c := dialTest(t, sshd.addr, keyPath, sshd)
 
 			var stdout, stderr bytes.Buffer
 			err := c.Run(t.Context(), cmd, &stdout, &stderr)
@@ -579,7 +619,7 @@ func TestRunClosesInputWhenItReturns(t *testing.T) {
 		close(sawEOF)
 		exit(0)
 	})
-	c := dialTest(t, sshd.addr, keyPath)
+	c := dialTest(t, sshd.addr, keyPath, sshd)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -632,7 +672,7 @@ func TestRunReturnsWhenTheGuestStopsAnswering(t *testing.T) {
 				exit(0)
 			})
 			addr, stall := startStallingProxy(t, sshd.addr)
-			c := dialTest(t, addr, keyPath)
+			c := dialTest(t, addr, keyPath, sshd)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
@@ -674,7 +714,7 @@ func TestSilentGuestFailsItsCommands(t *testing.T) {
 		exit(0)
 	})
 	addr, stall := startStallingProxy(t, sshd.addr)
-	c := newClient(dialTest(t, addr, keyPath).conn, 10*time.Millisecond, 500*time.Millisecond)
+	c := newClient(dialTest(t, addr, keyPath, sshd).conn, 10*time.Millisecond, 500*time.Millisecond)
 	ran := make(chan error, 1)
 	go func() { ran <- c.Run(t.Context(), "rooket up", io.Discard, io.Discard) }()
 	<-started
@@ -695,6 +735,27 @@ func TestSilentGuestFailsItsCommands(t *testing.T) {
 	}
 }
 
+// A VM forced off, or a guest that reboots, drops the connection.
+func TestLostConnectionFailsItsCommands(t *testing.T) {
+	keyPath, authKey := newLoginKey(t)
+	started := make(chan struct{}, 1)
+	sshd := startFakeSSHD(t, "127.0.0.1:0", authKey, func(_ string, stdin io.Reader, _, _ io.Writer, _ func(int)) {
+		started <- struct{}{}
+		io.Copy(io.Discard, stdin)
+	})
+	c := dialTest(t, sshd.addr, keyPath, sshd)
+	ran := make(chan error, 1)
+	go func() { ran <- c.Run(t.Context(), "rooket up", io.Discard, io.Discard) }()
+	<-started
+	c.conn.Close()
+	if err := <-ran; !errors.Is(err, ErrLost) {
+		t.Errorf("Run = %v, want one wrapping %v", err, ErrLost)
+	}
+	if err := c.Run(t.Context(), "true", io.Discard, io.Discard); !errors.Is(err, ErrLost) {
+		t.Errorf("Run on a connection already lost = %v, want one wrapping %v", err, ErrLost)
+	}
+}
+
 func TestOutputTrimsStdoutAndKeepsStderr(t *testing.T) {
 	keyPath, authKey := newLoginKey(t)
 	sshd := startFakeSSHD(t, "127.0.0.1:0", authKey, func(cmd string, _ io.Reader, stdout, stderr io.Writer, exit func(int)) {
@@ -706,7 +767,7 @@ func TestOutputTrimsStdoutAndKeepsStderr(t *testing.T) {
 		}
 		exit(0)
 	})
-	c := dialTest(t, sshd.addr, keyPath)
+	c := dialTest(t, sshd.addr, keyPath, sshd)
 
 	got, err := c.Output(t.Context(), "succeed")
 	if err != nil || got != "the answer" {
@@ -851,7 +912,7 @@ func TestPutWritesFile(t *testing.T) {
 			keyPath, authKey := newLoginKey(t)
 			dir := t.TempDir()
 			sshd := startFakeSSHD(t, "127.0.0.1:0", authKey, shIn(dir))
-			c := dialTest(t, sshd.addr, keyPath)
+			c := dialTest(t, sshd.addr, keyPath, sshd)
 			dest := filepath.Join(dir, putName)
 			if tc.existing {
 				writeOld(t, dest)
@@ -915,7 +976,7 @@ func TestPutLeavesTheDestinationWhenCutShort(t *testing.T) {
 			keyPath, authKey := newLoginKey(t)
 			dir := t.TempDir()
 			sshd := startFakeSSHD(t, "127.0.0.1:0", authKey, shIn(dir))
-			c := dialTest(t, sshd.addr, keyPath)
+			c := dialTest(t, sshd.addr, keyPath, sshd)
 			dest := filepath.Join(dir, putName)
 			if tc.existing {
 				writeOld(t, dest)

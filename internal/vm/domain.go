@@ -49,7 +49,7 @@ func DomainName(cluster string) string { return "rooket-" + cluster }
 type domainView struct {
 	Name, UUID, MarkerNS, Cluster      string
 	MemoryMiB, VCPUs                   int
-	AuthorizedKey                      string
+	AuthorizedKey, HostKeyCredential   string
 	RootDisk, DataDisk, DataDiskSerial string
 	ConsoleLog                         string
 	Forwards                           []forward
@@ -73,6 +73,7 @@ var domainTmpl = template.Must(template.New("domain").Parse(`<domain type='kvm'>
   <sysinfo type='smbios'>
     <oemStrings>
       <entry>io.systemd.credential:ssh.authorized_keys.root={{.AuthorizedKey}}</entry>
+      <entry>{{.HostKeyCredential}}</entry>
     </oemStrings>
   </sysinfo>
   <features><acpi/><apic/></features>
@@ -113,17 +114,18 @@ func DomainXML(d Domain) ([]byte, error) {
 		return nil, fmt.Errorf("defining %s: %w", DomainName(d.Cluster), err)
 	}
 	v := domainView{
-		Name:           escape(DomainName(d.Cluster)),
-		UUID:           domainUUID(d.Cluster),
-		MarkerNS:       escape(MarkerNS),
-		Cluster:        escape(d.Cluster),
-		MemoryMiB:      d.MemoryMiB,
-		VCPUs:          d.VCPUs,
-		AuthorizedKey:  escape(d.AuthorizedKey),
-		RootDisk:       escape(d.RootDisk),
-		DataDisk:       escape(d.DataDisk),
-		DataDiskSerial: escape(DataDiskSerial),
-		ConsoleLog:     escape(d.ConsoleLog),
+		Name:              escape(DomainName(d.Cluster)),
+		UUID:              domainUUID(d.Cluster),
+		MarkerNS:          escape(MarkerNS),
+		Cluster:           escape(d.Cluster),
+		MemoryMiB:         d.MemoryMiB,
+		VCPUs:             d.VCPUs,
+		AuthorizedKey:     escape(d.AuthorizedKey),
+		HostKeyCredential: escape(hostKeyCredential()),
+		RootDisk:          escape(d.RootDisk),
+		DataDisk:          escape(d.DataDisk),
+		DataDiskSerial:    escape(DataDiskSerial),
+		ConsoleLog:        escape(d.ConsoleLog),
 	}
 	for _, f := range []forward{{d.Ports.SSH, 22}, {d.Ports.API, GuestAPIPort}, {d.Ports.Registry, d.Ports.Registry}} {
 		if f.Host != 0 {

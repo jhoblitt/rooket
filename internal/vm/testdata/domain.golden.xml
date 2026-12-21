@@ -14,6 +14,7 @@
   <sysinfo type='smbios'>
     <oemStrings>
       <entry>io.systemd.credential:ssh.authorized_keys.root=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHJvb2tldC10ZXN0LWtleS1ub3QtYS1yZWFsLW9uZQ rooket-rook</entry>
+      <entry>io.systemd.credential.binary:systemd.unit-dropin.sshd.service~rooket=W1NlcnZpY2VdCkV4ZWNTdGFydFByZT0tL2Jpbi9zaCAtYyAnZm9yIGkgaW4gMSAyIDM7IGRvIGVjaG87IGVjaG8gcm9va2V0LWhvc3Qta2V5OiAkJChjYXQgL2V0Yy9zc2gvc3NoX2hvc3RfZWQyNTUxOV9rZXkucHViKTsgZG9uZSA+L2Rldi90dHlTMCcK</entry>
     </oemStrings>
   </sysinfo>
   <features><acpi/><apic/></features>

@@ -476,8 +476,8 @@ func TestDeployResolvesDevicesInGuest(t *testing.T) {
 	}
 	requireCalls(t, f, "state c1", "marked c1", "dial")
 	if len(f.dials) != 1 || f.dials[0].addr != "127.0.0.1:2205" ||
-		f.dials[0].keyPath != files.key || f.dials[0].knownHostPath != files.knownHost {
-		t.Errorf("dialled %+v, want 127.0.0.1:2205 with %s and %s", f.dials, files.key, files.knownHost)
+		f.dials[0].keyPath != files.key || f.dials[0].knownHostPath != files.knownHost || f.dials[0].consolePath != files.console {
+		t.Errorf("dialled %+v, want 127.0.0.1:2205 with %s, %s and %s", f.dials, files.key, files.knownHost, files.console)
 	}
 	if n := g.closeCalls(); n != 1 {
 		t.Errorf("closed the guest connection %d times, want once", n)
