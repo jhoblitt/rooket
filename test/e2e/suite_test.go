@@ -15,6 +15,29 @@
 //     with, and so the families its nodes, pods, and Services are checked for.
 //   - The container engine (podman by default, or docker via $ROOKET_ENGINE),
 //     kind, kubectl, helm and a Go toolchain are on PATH.
+//   - ROOKET_VM, truthy as rooket reads it, brings the suite's cluster up in a
+//     VM: every 'rooket up' the suite runs passes --vm, none passes
+//     --skip-block, which rooket refuses for a VM cluster, and the VM specs
+//     run, given a released Rook. The up/down specs run against the VM
+//     cluster; what they check of the host for a kind cluster they check of
+//     the guest and the VM instead. rooket is built statically, as the same
+//     binary runs in the VM, and ssh and virsh must be on PATH.
+//   - ROOKET_E2E_DISPOSABLE_HOST, truthy, says the host may lose what is
+//     not the suite's. Under ROOKET_VM the up/down spec that runs 'rooket
+//     prune --force' skips without it: prune acts on the whole host, removing
+//     every orphaned cluster, kind and VM alike, with its disks, every VM
+//     rooket made for a cluster with no state directory, and every VM guest
+//     image no cluster uses.
+//
+// Under ROOKET_VM, only the "rooket VM mode" container has ever been run, on a
+// workstation, with one worker and a cluster name of its own, since AfterSuite
+// takes down the cluster ROOKET_NAME names ("rook" when it is unset):
+//
+//	ROOKET_VM=1 ROOKET_ROOK_VERSION=v1.20.7 ROOKET_NAME=vm-e2e ROOKET_WORKERS=1 go test -tags e2e ./test/e2e/ -timeout 60m -ginkgo.focus 'rooket VM mode'
+//
+// The up/down, krbd and profiles containers have not been run under
+// ROOKET_VM=1 anywhere, nor with ROOKET_VM=1 and only ROOK_DIR set, where the
+// VM specs skip and those containers run against a VM cluster.
 //
 // Run with:  go test -tags e2e ./test/e2e/ -timeout 60m
 package e2e
@@ -42,7 +65,8 @@ var (
 	clusterName = envOr("ROOKET_NAME", "rook")
 	workers     = envOr("ROOKET_WORKERS", "3")
 	ipFamily    = os.Getenv("ROOKET_IP_FAMILY") // the cluster's --ip-family; unset, rooket's default
-	skipBlock   = envOr("ROOKET_SKIP_BLOCK", "true") == "true"
+	vmMode      = truthy(os.Getenv("ROOKET_VM"))
+	skipBlock   = envOr("ROOKET_SKIP_BLOCK", "true") == "true" && !vmMode
 	eng         = envOr("ROOKET_ENGINE", "podman") // engine for the suite's own container/kind calls
 
 	rooketBin   string   // built in BeforeSuite
@@ -56,6 +80,15 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// truthy reads an environment value as rooket reads $ROOKET_VM.
+func truthy(v string) bool {
+	switch strings.TrimSpace(strings.ToLower(v)) {
+	case "", "0", "false", "no", "off":
+		return false
+	}
+	return true
 }
 
 func numWorkers() int { n, _ := strconv.Atoi(workers); return n }
@@ -78,6 +111,16 @@ func ipFamilyArgs() []string {
 		return nil
 	}
 	return []string{"--ip-family", ipFamily}
+}
+
+// withVM adds --vm to an up when the suite's cluster runs in a VM, so that up
+// refuses a kind cluster of the suite's name rather than have the specs run
+// against it.
+func withVM(args []string) []string {
+	if !vmMode || len(args) == 0 || args[0] != "up" {
+		return args
+	}
+	return append([]string{"up", "--vm"}, args[1:]...)
 }
 
 // needsClone skips a spec that builds rook or edits its clone, which a run
@@ -127,12 +170,17 @@ var _ = BeforeSuite(func() {
 		bin := filepath.Join(GinkgoT().TempDir(), "rooket")
 		cmd := exec.Command("go", "build", "-o", bin, ".")
 		cmd.Dir = repoRoot
+		if vmMode {
+			// rooket refuses to run a binary in a VM that needs the host's
+			// libraries.
+			cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		}
 		out, err := cmd.CombinedOutput()
 		Expect(err).NotTo(HaveOccurred(), "build rooket:\n%s", out)
 		rooketBin = bin
 	}
-	GinkgoWriter.Printf("rooket: %s (cluster=%s workers=%s ipFamily=%s skipBlock=%v rook=%s version=%s)\n",
-		rooketBin, clusterName, workers, ipFamily, skipBlock, rookDir, rookVersion)
+	GinkgoWriter.Printf("rooket: %s (cluster=%s workers=%s ipFamily=%s skipBlock=%v vm=%v rook=%s version=%s)\n",
+		rooketBin, clusterName, workers, ipFamily, skipBlock, vmMode, rookDir, rookVersion)
 })
 
 // AfterSuite tears the cluster down best-effort, so a failed spec doesn't leave
@@ -179,6 +227,9 @@ var _ = AfterEach(func() {
 })
 
 func nodeDevDump() string {
+	if vmMode {
+		return "(not read: the nodes are in the VM)\n"
+	}
 	nodes, err := kindNodeNames()
 	if err != nil {
 		return err.Error()
@@ -207,7 +258,7 @@ func rooketRunEnv(timeout time.Duration, extraEnv []string, args ...string) (str
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var buf bytes.Buffer
-	cmd := exec.CommandContext(ctx, rooketBin, args...)
+	cmd := exec.CommandContext(ctx, rooketBin, withVM(args)...)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
