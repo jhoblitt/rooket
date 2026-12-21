@@ -41,10 +41,11 @@ var _ = Describe("rooket up/down", Ordered, func() {
 		Eventually(runningOSDs, 10*time.Minute, 15*time.Second).Should(Equal(numWorkers()))
 		Expect(osdNodes()).To(HaveLen(numWorkers()), "OSDs not spread one-per-node")
 
-		By("using no loop devices")
-		loops, err := hostLoopDevices()
-		Expect(err).NotTo(HaveOccurred(), "probe the host's loop devices")
-		Expect(loops).To(BeEmpty(), "loop devices attached on the host")
+		By("attaching no loop devices")
+		loops, err := attachedLoops(sysBlock)
+		Expect(err).NotTo(HaveOccurred(), "list the host's loop devices")
+		Expect(loopsSince(loopsBefore, loops)).To(BeEmpty(),
+			"loop devices attached on the host since the suite started")
 
 		By("masking the host's real devices from every node (allowlist prune)")
 		nodes, err := kindNodeNames()
@@ -421,16 +422,6 @@ func osdNodes() []string {
 		nodes = append(nodes, n)
 	}
 	return nodes
-}
-
-// hostLoopDevices returns the host's attached loop devices, one losetup line
-// each.
-func hostLoopDevices() ([]string, error) {
-	out, err := enginePrivileged("losetup -a")
-	if err != nil {
-		return nil, err
-	}
-	return nonEmptyLines(out), nil
 }
 
 // kindNodeNames returns the node container names of the rooket cluster.

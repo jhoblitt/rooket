@@ -4,9 +4,91 @@
 package e2e
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
+
+// fakeSysBlock lays out a sysfs block directory: each device a directory, and
+// each attached loop device with the loop/backing_file the kernel gives it.
+func fakeSysBlock(t *testing.T, devices []string, backing map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, dev := range devices {
+		if err := os.MkdirAll(filepath.Join(dir, dev), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for dev, file := range backing {
+		loop := filepath.Join(dir, dev, "loop")
+		if err := os.MkdirAll(loop, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(loop, "backing_file"), []byte(file+"\n"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// The devices a GitHub runner's snaps hold, beside a free loop device and a
+// disk: only the attached loop devices count.
+func TestAttachedLoops(t *testing.T) {
+	dir := fakeSysBlock(t, []string{"loop0", "loop1", "loop2", "sda"}, map[string]string{
+		"loop1": "/var/lib/snapd/snaps/snapd_28332.snap",
+		"loop0": "/var/lib/snapd/snaps/core22_3129.snap",
+	})
+
+	got, err := attachedLoops(dir)
+	want := []string{
+		"loop0 /var/lib/snapd/snaps/core22_3129.snap",
+		"loop1 /var/lib/snapd/snaps/snapd_28332.snap",
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("attachedLoops = (%q, %v), want (%q, nil)", got, err, want)
+	}
+}
+
+func TestAttachedLoopsOnAHostWithNone(t *testing.T) {
+	got, err := attachedLoops(fakeSysBlock(t, []string{"loop0", "sda"}, nil))
+	if err != nil || len(got) != 0 {
+		t.Errorf("attachedLoops = (%q, %v), want none", got, err)
+	}
+}
+
+func TestLoopsSince(t *testing.T) {
+	snaps := []string{
+		"loop0 /var/lib/snapd/snaps/core22_3129.snap",
+		"loop1 /var/lib/snapd/snaps/snapd_28332.snap",
+	}
+	cases := []struct {
+		name        string
+		before, now []string
+		want        []string
+	}{
+		{"the host's own devices are not the bring-up's", snaps, snaps, nil},
+		{"none before and none now", nil, nil, nil},
+		{"a device gone since is not one attached", snaps, snaps[:1], nil},
+		{
+			"a device attached since",
+			snaps, append(slices.Clone(snaps), "loop2 /var/lib/rook/osd.img"),
+			[]string{"loop2 /var/lib/rook/osd.img"},
+		},
+		{
+			"a device reattached to another file",
+			snaps, []string{snaps[0], "loop1 /var/lib/rook/osd.img"},
+			[]string{"loop1 /var/lib/rook/osd.img"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := loopsSince(c.before, c.now); !slices.Equal(got, c.want) {
+				t.Errorf("loopsSince(%q, %q) = %q, want %q", c.before, c.now, got, c.want)
+			}
+		})
+	}
+}
 
 func TestAddrFamilies(t *testing.T) {
 	cases := []struct {

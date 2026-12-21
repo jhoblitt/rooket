@@ -6,9 +6,15 @@
 package e2e
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 )
 
 var (
@@ -99,6 +105,47 @@ func addrFamilies(addrs []string) ([]string, error) {
 		}
 	}
 	return families, nil
+}
+
+// sysBlock is where the kernel lists the host's block devices.
+const sysBlock = "/sys/block"
+
+// attachedLoops returns the loop devices attached under a sysfs block
+// directory, each as "<device> <backing file>", sorted. The kernel gives a
+// loop device its backing_file attribute only while a file is attached, so one
+// without it is free and is left out.
+func attachedLoops(sysBlock string) ([]string, error) {
+	files, err := filepath.Glob(filepath.Join(sysBlock, "loop*", "loop", "backing_file"))
+	if err != nil {
+		return nil, err
+	}
+	loops := make([]string, 0, len(files))
+	for _, f := range files {
+		backing, err := os.ReadFile(f)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Detached between the glob and the read.
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		dev := filepath.Base(filepath.Dir(filepath.Dir(f)))
+		loops = append(loops, dev+" "+strings.TrimSpace(string(backing)))
+	}
+	slices.Sort(loops)
+	return loops, nil
+}
+
+// loopsSince returns the loop devices of now that before does not hold: the
+// ones attached, or attached to another file, in between.
+func loopsSince(before, now []string) []string {
+	var added []string
+	for _, l := range now {
+		if !slices.Contains(before, l) {
+			added = append(added, l)
+		}
+	}
+	return added
 }
 
 // mustAtoi converts a regexp-captured \d+ group; the pattern guarantees digits,
