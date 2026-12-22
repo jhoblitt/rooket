@@ -346,6 +346,138 @@ a public address. A rooket from before VM mode does not know a VM
 cluster's record and would take its name for a kind cluster's: do not run one
 against a VM cluster.
 
+### Trying VM mode
+
+This walkthrough tests VM mode by hand, on a workstation that may have other
+rooket clusters, in about fifteen minutes; the first `up --vm` on a host adds
+its downloads. It needs no root and no rook checkout, and touches only the
+cluster it names. Do not use `down --all`, `prune`, `--delete-cache` or the
+end-to-end suite for this: they reach other clusters on the host.
+
+Build the rooket to test, statically, from its checkout, and pick a name that
+`rooket list` does not show. Every command below needs these two variables,
+in each new shell:
+
+```console
+$ export ROOKET=$HOME/bin/rooket-vm ROOKET_NAME=vm-try
+$ mkdir -p "$HOME/bin"
+$ CGO_ENABLED=0 go build -o "$ROOKET" .
+$ "$ROOKET" list
+```
+
+Check the host. `/dev/kvm` must be writable, `virsh` must answer without a
+password, and the VM takes 16 GiB of the memory `free` shows as available
+unless `--vm-memory` says otherwise:
+
+```console
+$ test -w /dev/kvm && echo kvm ok
+$ virsh -c qemu:///session list --all
+$ command -v qemu-img passt kind kubectl helm curl python3
+$ free -g
+```
+
+Bring the cluster up, then deploy a pod that mounts an rbd volume:
+
+```console
+$ "$ROOKET" up --vm --rook-version v1.20.7 --workers 1 --wait
+$ "$ROOKET" deploy --with-only rbd
+$ "$ROOKET" k wait --for=condition=Ready pod/rooket-rbd-smoke --timeout=5m
+```
+
+`up` ends with the cluster `ready for clients`. While it waits it prints `not
+ready` lines, which are normal until its 20-minute timeout. A `targetcli …
+failed, continuing` warning and, on a later `up`, an `iscsiadm` message
+saying `session exists` are normal too. Then check each of these; a result
+other than the one given is a finding.
+
+1. **The cluster is a VM's.** `list` shows it as `vm`, and the nodes'
+   `KERNEL-VERSION` is the guest's, Fedora's, not the host's. Should the two
+   be the same version, `list` alone decides:
+
+   ```console
+   $ "$ROOKET" list
+   $ "$ROOKET" k get nodes -o wide; uname -r
+   ```
+
+2. **The rbd volume is mapped in the guest's kernel only.** The first two
+   commands print the same ID; the third, on the host, must not print it. IDs
+   it does print, or its finding no such file, are not this cluster's doing:
+
+   ```console
+   $ "$ROOKET" k -n rook-ceph exec deploy/rook-ceph-tools -- ceph fsid
+   $ "$ROOKET" k exec rooket-rbd-smoke -- sh -c 'cat /sys/bus/rbd/devices/*/cluster_fsid'
+   $ cat /sys/bus/rbd/devices/*/cluster_fsid
+   ```
+
+3. **So are its iSCSI disks.** The first command prints one target,
+   `…rooket:vm-try-worker0-disk0`; the second, on the host, prints nothing:
+
+   ```console
+   $ "$ROOKET" k exec rooket-rbd-smoke -- sh -c 'cat /sys/class/iscsi_session/*/targetname'
+   $ grep -hs "rooket:$ROOKET_NAME-" /sys/class/iscsi_session/*/targetname
+   ```
+
+4. **The guard closes the host's loopback.** The guest's gateway has the
+   address of the host's own, and leads to the host's loopback. With a
+   listener there, `curl` on the host prints `200`, and in the pod the first
+   `wget` times out. The second must succeed: it shows that the pod has a
+   network and only the host is closed to it. Run the block in one shell:
+
+   ```console
+   $ gw=$(ip -4 route show default | awk '{print $3; exit}')
+   $ dir=$(mktemp -d)
+   $ python3 -m http.server --bind 127.0.0.1 --directory "$dir" 18099 & srv=$!
+   $ sleep 1
+   $ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18099/
+   $ "$ROOKET" k exec rooket-rbd-smoke -- wget -T 5 -q -O- "http://$gw:18099/"
+   $ "$ROOKET" k exec rooket-rbd-smoke -- wget -T 10 -q -O /dev/null http://quay.io/
+   $ kill "$srv"; rmdir "$dir"
+   ```
+
+5. **What a VM cluster cannot do is refused.** The first three exit non-zero,
+   saying why, and `list` still shows the cluster as `vm`:
+
+   ```console
+   $ "$ROOKET" up --vm=false
+   $ "$ROOKET" up --vm --vm-memory 8
+   $ "$ROOKET" ceph-config --out ./ceph-config
+   $ "$ROOKET" list
+   ```
+
+6. **`down` keeps the VM's disks and `up` starts a new cluster on them.**
+   `down` takes at most 90 seconds with the volume mounted, and leaves the VM
+   `shut off`. It gives the guest 30 seconds to shut down and then says it is
+   forcing it off, which is normal with a volume mounted. An `up` run since
+   the pod was deployed, without `--with-only rbd`, removed the pod: deploy it
+   again first, or no volume is mounted. The next `up` needs
+   no flags but `--wait`, and says it is deleting what is left of the old
+   cluster. That cluster's data is gone: `ceph fsid` prints another ID than
+   in step 2, and the last command does not find the pod:
+
+   ```console
+   $ "$ROOKET" down
+   $ virsh -c qemu:///session domstate "rooket-$ROOKET_NAME"
+   $ "$ROOKET" up --wait
+   $ "$ROOKET" k -n rook-ceph exec deploy/rook-ceph-tools -- ceph fsid
+   $ "$ROOKET" k get pod rooket-rbd-smoke
+   ```
+
+7. **`down --delete-disks` leaves nothing of the cluster.** Afterwards
+   neither command finds it. The guest image in `~/.cache/rooket/vm/` and the
+   shared image cache stay, for the next cluster:
+
+   ```console
+   $ "$ROOKET" down --delete-disks
+   $ virsh -c qemu:///session list --all --name | grep -x "rooket-$ROOKET_NAME"
+   $ "$ROOKET" list | grep -w "$ROOKET_NAME"
+   ```
+
+Always finish with step 7, also after a failure, once you have what you need
+from it, and then `rm "$ROOKET"`. When `up` fails before the cluster answers,
+or prints nothing for minutes, the guest's boot is logged in `~/.local/share/rooket/<name>/vm/console.log`,
+which goes with the cluster. A report needs `"$ROOKET" version`, the command,
+its whole output, and the host's distribution and container engine.
+
 ## Using rooket as a test harness
 
 A consumer's test suite usually runs its client — librados, an S3 SDK — on
