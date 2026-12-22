@@ -203,6 +203,11 @@ func Drifted(checks []DeviceCheck) bool {
 // again. Starting an already-running container is a no-op, so a cluster that
 // stopped only partway is handled by the same call.
 //
+// The engine hands out addresses anew at every start, so a node can come back
+// with another one than the cluster knows it by. Start repairs what that
+// breaks and does not mend itself, whether or not an address changed: that
+// cannot be told once the nodes are up. It is safe to repeat.
+//
 // The waits are what make a resume safe to hand back to the caller: the
 // concurrent steps that follow creation talk to the apiserver, and the deploy
 // after them schedules pods, so returning at "containers started" would race
@@ -211,17 +216,169 @@ func Start(w io.Writer, eng engine.Engine, clusterName string, nodes []string) e
 	if err := run.CmdTo(w, eng.String(), append([]string{"start"}, nodes...)...); err != nil {
 		return fmt.Errorf("start node containers: %w", err)
 	}
+	for _, node := range nodes {
+		syncNodeConfig(w, eng, node)
+	}
 	if err := WaitAPIServer(w, clusterName); err != nil {
 		return err
 	}
-	// NOTE: on a resume this is close to a no-op — the Node objects come back
-	// from etcd still carrying the Ready they had when the cluster stopped, and
-	// kube-controller-manager only flips them to Unknown a grace period after IT
-	// starts. It still covers the case where a kubelet never comes back at all.
+	if err := repairKubelet(w, eng, clusterName); err != nil {
+		return err
+	}
+	// The Node objects come back from etcd still carrying the Ready they had
+	// when the cluster stopped, and kube-controller-manager only flips them to
+	// Unknown a grace period after IT starts. A kubelet that never comes back
+	// shows as an address nobody corrected, when the node's has changed, and
+	// is otherwise caught only if it had not been Ready.
 	run.Fprintf(w, "waiting for nodes to re-register\n")
+	if err := waitForNodeAddresses(eng, clusterName, nodes, nodeReadyTimeout); err != nil {
+		return err
+	}
+	if err := restartKindnet(w, clusterName); err != nil {
+		return err
+	}
 	return run.CmdTo(w, "kubectl", "--context", "kind-"+clusterName,
 		"wait", "--for=condition=Ready", "nodes", "--all",
 		"--timeout="+nodeReadyTimeout.String())
+}
+
+// boundedSync defines flush, which writes the filesystem of a path to disk, or
+// fails when that takes over 30 s. A sync the kernel never finishes cannot be
+// killed, only left behind, and holds none of the output its caller waits for.
+const boundedSync = `flush() {
+	sync -f "$1" >/dev/null 2>&1 & p=$!; n=0
+	while kill -0 $p 2>/dev/null; do
+		[ $n -lt 300 ] || { echo "not on disk after 30 s" >&2; return 1; }
+		n=$((n+1)); sleep 0.1
+	done
+	wait $p
+}`
+
+// syncNodeConfigScript waits for the entrypoint of a kind node to hand over to
+// systemd, which it does once it has rewritten the node's configuration, and
+// has that written to disk.
+const syncNodeConfigScript = `i=0
+while [ "$(cat /proc/1/comm)" != systemd ] && [ $i -lt 300 ]; do i=$((i+1)); sleep 0.1; done
+` + boundedSync + `
+flush /etc/kubernetes`
+
+// syncNodeConfig writes to disk what the start of node made of its
+// configuration. When a node's address has changed, the entrypoint of kind's
+// node images rewrites the files the control plane runs from and leaves them
+// to the kernel to write. A machine that stops before it has comes back with
+// empty ones, and nothing starts from those. A node whose files could not be
+// written now is no worse off than before, so that is only warned of.
+func syncNodeConfig(w io.Writer, eng engine.Engine, node string) {
+	if _, err := run.OutputTo(io.Discard, eng.String(), "exec", node, "sh", "-c", syncNodeConfigScript); err != nil {
+		run.Fprintf(w, "warning: writing the configuration of node %s to disk: %v\n", node, withStderr(err))
+	}
+}
+
+// repairKubeletScript points the control plane's kubelet at the API server by
+// name, as the node's admin.conf does. kubeadm writes the node's address into
+// kubelet.conf from Kubernetes 1.33 on, and the entrypoint of kind's node
+// images corrects a changed address in the other files but, in images that
+// predate the fix, not in this one. The kubelet then never reaches the API
+// server again. The name holds for whatever address the node has next.
+const repairKubeletScript = boundedSync + `
+cd /etc/kubernetes || exit 1
+want=$(sed -n 's/^ *server: *//p' admin.conf)
+[ -n "$want" ] || exit 1
+[ "$(sed -n 's/^ *server: *//p' kubelet.conf)" = "$want" ] && exit 0
+sed -i "s|^\( *server: *\).*|\1$want|" kubelet.conf && { flush kubelet.conf || :; } && systemctl restart kubelet && echo repaired`
+
+func repairKubelet(w io.Writer, eng engine.Engine, clusterName string) error {
+	node := clusterName + "-control-plane"
+	out, err := run.OutputTo(io.Discard, eng.String(), "exec", node, "sh", "-c", repairKubeletScript)
+	if err != nil {
+		return fmt.Errorf("point the kubelet of node %s at the apiserver: %w", node, withStderr(err))
+	}
+	if out == "repaired" {
+		run.Fprintf(w, "pointed the kubelet of node %s at the apiserver by name\n", node)
+	}
+	return nil
+}
+
+const (
+	// containerAddrFormat renders the addresses of one node container.
+	containerAddrFormat = `{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.GlobalIPv6Address}} {{end}}`
+	// nodeAddrPath renders each Node as "<name> <internal address>...".
+	nodeAddrPath = `{range .items[*]}{.metadata.name}{range .status.addresses[?(@.type=="InternalIP")]}{" "}{.address}{end}{"\n"}{end}`
+)
+
+// waitForNodeAddresses waits until every node is registered under addresses
+// its container has now, which only its kubelet can bring about. Like
+// waitForAPIServer it polls silently and reports the last answer.
+func waitForNodeAddresses(eng engine.Engine, clusterName string, nodes []string, timeout time.Duration) error {
+	out, err := run.OutputTo(io.Discard, eng.String(),
+		append([]string{"inspect", "--format", containerAddrFormat}, nodes...)...)
+	if err != nil {
+		return fmt.Errorf("inspect the addresses of the node containers: %w", withStderr(err))
+	}
+	lines := strings.Split(out, "\n")
+	if len(lines) != len(nodes) {
+		return fmt.Errorf("inspect returned the addresses of %d node containers, want %d", len(lines), len(nodes))
+	}
+	now := make(map[string][]string, len(nodes))
+	for i, node := range nodes {
+		now[node] = strings.Fields(lines[i])
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		out, err := run.OutputTo(io.Discard, "kubectl",
+			"--context", "kind-"+clusterName, "--request-timeout=10s",
+			"get", "nodes", "-o", "jsonpath="+nodeAddrPath)
+		if err == nil {
+			if err = staleNode(out, now); err == nil {
+				return nil
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("the nodes did not re-register within %s: %w", timeout, withStderr(err))
+		}
+		time.Sleep(nodeAddrPoll)
+	}
+}
+
+// nodeAddrPoll is how often waitForNodeAddresses asks. Tests shorten it.
+var nodeAddrPoll = 2 * time.Second
+
+// staleNode returns an error naming a node of now, the addresses of each
+// node's container, that registered, nodeAddrPath's output, does not list
+// under those addresses.
+func staleNode(registered string, now map[string][]string) error {
+	addrs := map[string][]string{}
+	for line := range strings.Lines(registered) {
+		if f := strings.Fields(line); len(f) > 0 {
+			addrs[f[0]] = f[1:]
+		}
+	}
+	for _, node := range slices.Sorted(maps.Keys(now)) {
+		known := addrs[node]
+		if len(known) == 0 || slices.ContainsFunc(known, func(a string) bool { return !slices.Contains(now[node], a) }) {
+			return fmt.Errorf("node %s is registered under %v, and its container has %v", node, known, now[node])
+		}
+	}
+	return nil
+}
+
+// restartKindnet replaces the pods of kindnet, the cluster's network. Each is
+// told its node's address when it starts, which on a resume is before the
+// kubelet has registered a new one. A pod told the old address takes its own
+// node for another, and never sets up the network there: a node that had none
+// yet stays NotReady. A pod on a node whose kubelet is dead is never gone, so
+// the wait for that is bounded.
+func restartKindnet(w io.Writer, clusterName string) error {
+	kubectl := []string{"--context", "kind-" + clusterName, "-n", "kube-system"}
+	if err := run.CmdTo(w, "kubectl", append(kubectl, "delete", "pods", "-l", "app=kindnet",
+		"--timeout="+nodeReadyTimeout.String())...); err != nil {
+		return fmt.Errorf("restart kindnet: %w", err)
+	}
+	if err := run.CmdTo(w, "kubectl", append(kubectl, "rollout", "status", "daemonset/kindnet",
+		"--timeout="+nodeReadyTimeout.String())...); err != nil {
+		return fmt.Errorf("restart kindnet: %w", err)
+	}
+	return nil
 }
 
 // WaitAPIServer blocks until the cluster's apiserver serves /readyz. Every

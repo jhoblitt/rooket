@@ -298,6 +298,9 @@ func downAllRun(cmd *cobra.Command) error {
 			if kc != "" {
 				_ = os.Remove(kc)
 			}
+			if marker, err := resumeMarker(n); err == nil {
+				_ = os.Remove(marker)
+			}
 			// Preserved images must still be zapped so the next up starts clean;
 			// images about to be deleted don't need it.
 			// A sweep reports and keeps going: the next 'up' on that clone hits

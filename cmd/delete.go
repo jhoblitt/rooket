@@ -98,6 +98,9 @@ func deleteClusterAndZap(out io.Writer, name string, zap bool) error {
 	if kc, err := kubeconfigPath(name); err == nil {
 		_ = os.Remove(kc)
 	}
+	if marker, err := resumeMarker(name); err == nil {
+		_ = os.Remove(marker)
+	}
 	if !zap {
 		return nil
 	}

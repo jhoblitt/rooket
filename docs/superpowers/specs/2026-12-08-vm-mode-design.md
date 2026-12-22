@@ -605,6 +605,7 @@ that runs without `--vm`.
 | `block` and `cluster` subcommands | Act on the host. |
 | Cluster creation | It starts the cache itself, publishes the registry on loopback only, and its kind configuration's networking section holds nothing but the IP family. |
 | Registry-port repair | Asks the host's engine about the registry, as today. |
+| Resuming a stopped cluster | Keeps the cluster and its disks, as today. New: the engine may give its nodes other addresses when they start, so the control plane's kubelet and the cluster's network are corrected, and a resume that did not finish is done again. |
 | The cache | Created and started as today. New: it is attached to the `kind` network if it is found off it. |
 | Port allocation | As today, and it now also avoids the ports VM clusters have recorded. |
 | Liveness | Asked of kind through the host's engines, as today. libvirt is not consulted on a host with no rooket domains. |

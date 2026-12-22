@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -473,19 +474,56 @@ func resumeCluster(out io.Writer, name string, workers int, ipFamily cluster.IPF
 		}
 	}
 
-	if cluster.AllRunning(states) {
+	if cluster.AllRunning(states) && !resumeUnfinished(name) {
 		run.Fprintf(out, "cluster %q already exists and is running, skipping creation\n", name)
 		// Running node containers say nothing about the control plane inside
 		// them, and the steps after this one all talk to the apiserver.
 		return true, cluster.WaitAPIServer(out, name)
 	}
 
-	run.Fprintf(out, "cluster %q exists but is stopped\n", name)
+	if cluster.AllRunning(states) {
+		run.Fprintf(out, "cluster %q is running, but its last resume did not finish\n", name)
+	} else {
+		run.Fprintf(out, "cluster %q exists but is stopped\n", name)
+	}
 	run.Fprintf(out, "==> resuming the stopped cluster\n")
+	marker, err := resumeMarker(name)
+	if err != nil {
+		return false, err
+	}
+	if _, err := ensureStateDir(name); err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		return false, fmt.Errorf("record that cluster %q is being resumed: %w", name, err)
+	}
 	if err := cluster.Start(out, containerEngine, name, nodes); err != nil {
 		return false, fmt.Errorf("resume the stopped cluster %q: %w; %s", name, err, deleteHint(name))
 	}
+	if err := os.Remove(marker); err != nil {
+		return false, fmt.Errorf("record that cluster %q was resumed: %w", name, err)
+	}
 	return true, nil
+}
+
+// resumeMarker is the file that is in a cluster's state directory from the
+// start of a resume until it succeeds. The node containers of a resume cut
+// short run, and look like those of a cluster that is whole.
+func resumeMarker(name string) (string, error) {
+	dir, err := stateDirPath(name)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "resuming"), nil
+}
+
+func resumeUnfinished(name string) bool {
+	marker, err := resumeMarker(name)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(marker)
+	return err == nil
 }
 
 // nodeStates renders the per-node engine states for an error that refuses to

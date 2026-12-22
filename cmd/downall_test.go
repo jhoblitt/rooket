@@ -270,11 +270,18 @@ func TestDownAllRunsNoKindTeardownForVM(t *testing.T) {
 			})
 			writeOSDImage(t, kindName)
 			addVMCluster(t, f, vmName, vm.ShutOff, "")
+			// A resume cut short is over once the cluster is gone.
+			marker, err := resumeMarker(kindName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, marker, "")
 
 			out, err := runDown(t, append([]string{"--all", "--force"}, args...)...)
 			if err != nil {
 				t.Fatalf("down --all %v: %v\n%s", args, err, out)
 			}
+			requireFileGone(t, marker)
 			got := calls(t, log)
 			if !strings.Contains(got, "kind delete cluster --name "+kindName) {
 				t.Errorf("down --all %v did not delete the kind cluster %s:\n%s", args, kindName, got)

@@ -307,3 +307,64 @@ func TestCreateDefaultsUnchanged(t *testing.T) {
 		t.Errorf("banner's image cache line = %q, want it to name rooket-cache", got)
 	}
 }
+
+// A resume that failed or was cut short leaves nodes that run, and so look
+// like those of a whole cluster. The next run resumes again instead of taking
+// them for one; a cluster that is running otherwise is left alone.
+func TestResumeCutShortIsResumedAgain(t *testing.T) {
+	const name = "c1"
+	t.Setenv("HOME", t.TempDir())
+	fail := filepath.Join(t.TempDir(), "fail")
+	log := stubPodman(t, fmt.Sprintf(`case "$1 $2 $3" in
+"inspect --format {{.State.Status}}"*) [ -e %[1]q.stopped ] && echo exited || echo running ;;
+"inspect "*) echo 10.89.0.2 ;;
+"start "*) [ ! -e %[1]q ] ;;
+esac`, fail))
+	bin := os.Getenv("PATH")
+	for stub, body := range map[string]string{
+		"kind":    "echo c1-control-plane",
+		"kubectl": `case "$*" in *"get nodes"*) echo c1-control-plane 10.89.0.2 ;; esac`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, stub), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	starts := func() int { return strings.Count(calls(t, log), "start "+name) }
+	resume := func() error {
+		_, err := resumeCluster(io.Discard, name, 0, cluster.IPv4, nil)
+		return err
+	}
+
+	if err := resume(); err != nil || starts() != 0 {
+		t.Fatalf("a running cluster: %v, started %d times, want 0", err, starts())
+	}
+	marker, err := resumeMarker(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, fail, "")
+	writeFile(t, fail+".stopped", "")
+	if err := resume(); err == nil || starts() != 1 {
+		t.Fatalf("a resume that fails = %v, started %d times, want an error and 1", err, starts())
+	}
+	requireFileKept(t, marker)
+	for _, f := range []string{fail, fail + ".stopped"} {
+		if err := os.Remove(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := resume(); err != nil || starts() != 2 {
+		t.Fatalf("the next resume = %v, started %d times, want 2", err, starts())
+	}
+	requireFileGone(t, marker)
+	if err := resume(); err != nil || starts() != 2 {
+		t.Fatalf("the run after it = %v, started %d times, want still 2", err, starts())
+	}
+
+	// A cluster deleted before it was resumed takes the record with it.
+	writeFile(t, marker, "")
+	if err := deleteClusterAndZap(io.Discard, name, false); err != nil {
+		t.Fatal(err)
+	}
+	requireFileGone(t, marker)
+}
