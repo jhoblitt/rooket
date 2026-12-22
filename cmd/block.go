@@ -746,7 +746,7 @@ func initiatorNameCurrent(path, wantIQN string) bool {
 //  3. Create fileio backstores, iSCSI targets, LUNs, and ACLs via targetcli
 //  4. Save the targetcli config
 //  5. Restart iscsid, if writeInitiator, to pick up the new name
-//  6. Discover targets and log in with iscsiadm
+//  6. Discover targets and log in to each with iscsiadm, in the order of disks
 //  7. Rescan each target's LUNs with iscsiadm
 func buildISCSISteps(initIQN string, disks []iscsiDisk, sizeGB int, writeInitiator bool) []privStep {
 	steps := []privStep{{argv: []string{"systemctl", "start", "iscsid"}}}
@@ -777,10 +777,14 @@ func buildISCSISteps(initIQN string, disks []iscsiDisk, sizeGB int, writeInitiat
 	if writeInitiator {
 		steps = append(steps, privStep{argv: []string{"systemctl", "restart", "iscsid"}, settle: time.Second})
 	}
-	steps = append(steps,
-		privStep{argv: []string{"iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", "127.0.0.1"}},
-		privStep{argv: []string{"iscsiadm", "-m", "node", "--login"}, ignoreErr: true},
-	)
+	steps = append(steps, privStep{argv: []string{"iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", "127.0.0.1"}})
+	// One at a time: the kernel names disks in the order they appear, and one
+	// login to all the targets has them appear in any. Node containers are bound
+	// to those names, so disks that come back in another order after a restart
+	// cost the cluster (see cluster.CheckDevices).
+	for _, d := range disks {
+		steps = append(steps, privStep{argv: []string{"iscsiadm", "-m", "node", "-T", d.targetIQN, "--login"}, ignoreErr: true})
+	}
 	// --login is a no-op on a target the initiator already has a session
 	// with: it prints nothing and scans nothing. So a target created (or
 	// given a new LUN) after that session was established — e.g. a prior run

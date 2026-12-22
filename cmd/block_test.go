@@ -243,15 +243,22 @@ func TestBuildISCSIStepsRescansAfterLogin(t *testing.T) {
 	for _, write := range []bool{true, false} {
 		steps := buildISCSISteps(initIQN, disks, 10, write)
 
+		// One login each, in the order of disks, which is the order the
+		// kernel names them in.
 		loginIdx := -1
+		var logins []string
 		for i, s := range steps {
-			if slices.Equal(s.argv, []string{"iscsiadm", "-m", "node", "--login"}) {
+			if slices.Contains(s.argv, "--login") {
 				loginIdx = i
-				break
+				logins = append(logins, strings.Join(s.argv, " "))
 			}
 		}
-		if loginIdx == -1 {
-			t.Fatalf("writeInitiator=%v: no --login step found", write)
+		wantLogins := []string{
+			"iscsiadm -m node -T " + disks[0].targetIQN + " --login",
+			"iscsiadm -m node -T " + disks[1].targetIQN + " --login",
+		}
+		if !slices.Equal(logins, wantLogins) {
+			t.Fatalf("writeInitiator=%v: logins = %q, want %q", write, logins, wantLogins)
 		}
 
 		for _, d := range disks {
