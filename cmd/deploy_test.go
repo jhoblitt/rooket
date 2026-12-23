@@ -240,6 +240,26 @@ func TestDeploySetupUsesTheRecordedShape(t *testing.T) {
 	}
 }
 
+// A state directory alone makes a name a kind cluster's, which up --vm refuses
+// to put in a VM.
+func TestDeploySetupLeavesNothingOfANameWithoutACluster(t *testing.T) {
+	isolateDeploySetup(t, "none", clusterShape{Workers: 1, DiskCount: 1, IQNDate: "2003-01"})
+	dir, err := stateDirPath("none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := deploySetup(deployCmd); err == nil || !strings.Contains(err.Error(), `there is no cluster "none"`) {
+		t.Errorf("deploySetup = %v, want it to say there is no such cluster", err)
+	}
+	if dirExists(t, dir) {
+		t.Errorf("deploySetup made %s", dir)
+	}
+	requireFileGone(t, dir+".lock")
+}
+
 func TestDeploySetupRejectsAContradictingWorkersFlag(t *testing.T) {
 	isolateDeploySetup(t, "single", clusterShape{Workers: 1, DiskCount: 1, IQNDate: "2003-01"})
 	parseDeployFlags(t, "--workers=3")

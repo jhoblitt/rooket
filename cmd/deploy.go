@@ -223,6 +223,19 @@ func deploySetupCharts(cmd *cobra.Command, clusterChart bool) (rookSource, []pro
 		}
 	}()
 
+	// A name that has no cluster must not get a state directory here, which
+	// would make it a kind cluster's.
+	dir, err := stateDirPath(name)
+	if err != nil {
+		return rookSource{}, nil, nil, err
+	}
+	if missing, err := isMissing(dir); err != nil {
+		return rookSource{}, nil, nil, err
+	} else if missing {
+		removeClusterLockOnRelease(name)
+		return rookSource{}, nil, nil, fmt.Errorf("there is no cluster %q (run 'rooket up')", name)
+	}
+
 	// 'rooket up' calls in with these flags unset, so they take the record its
 	// create step just wrote from the same values it forwarded.
 	if err := useRecordedShape(name, cmd.Flags().Changed, matchShape, &deployWorkers, &deployDiskCount, &deployIQNDate); err != nil {
