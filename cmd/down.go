@@ -142,7 +142,10 @@ Example:
 		// images: removing them is the only step that needs root, and keeping
 		// them lets the next up skip its privileged block setup too. So a plain
 		// down leaves them alone; --delete-disks is the full, privileged teardown.
-		if downSkipBlock || downDiskCount == 0 || !downDeleteDisks {
+		if downDeleteDisks && !downSkipBlock && !downSkipCluster && downDiskCount == 0 && !hasLIODisks(downName, downIQNDate) {
+			run.Printf("==> [2/2] block teardown (skipped; the cluster has no disks)\n")
+			removeStateDir(downName)
+		} else if downSkipBlock || downDiskCount == 0 || !downDeleteDisks {
 			run.Printf("==> [2/2] block teardown (skipped; disk images and iSCSI targets preserved — pass --delete-disks to remove them)\n")
 		} else {
 			run.Printf("==> [2/2] block teardown\n")
@@ -220,6 +223,12 @@ func downVM(name string) error {
 		removeStateDir(name)
 	}
 	return finishDown()
+}
+
+// hasLIODisks reports whether the host serves an iSCSI disk of the cluster,
+// whose image is in the cluster's state directory.
+func hasLIODisks(name, iqnDate string) bool {
+	return len(lioDisks(hostLIORoot(), name, iqnDate)) > 0
 }
 
 // removeStateDir removes the cluster's state directory and, once it is gone,

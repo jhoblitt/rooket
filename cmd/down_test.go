@@ -1007,6 +1007,48 @@ func TestDownWithNoDisksToFindRunsNothingPrivileged(t *testing.T) {
 	}
 }
 
+// A cluster made without disks has nothing for the block teardown to do, and
+// --delete-disks still takes its state directory: up --vm, which sends its
+// user here, refuses a name that has one. Targets the host serves for it all
+// the same have their images there, so they keep it.
+func TestDownDeleteDisksOfADisklessCluster(t *testing.T) {
+	const name = "w2-recorded-diskless"
+	served := map[string]string{name + "-worker0-disk0": "/worker0-disk0.img"}
+	for _, tt := range []struct {
+		args []string
+		lio  map[string]string
+		gone bool
+	}{
+		{args: []string{"--delete-disks"}, gone: true},
+		{args: []string{"--delete-disks"}, lio: served},
+		{},
+		{args: []string{"--delete-disks", "--skip-block"}},
+		{args: []string{"--delete-disks", "--skip-cluster"}},
+	} {
+		t.Run(fmt.Sprint(tt.args, len(tt.lio)), func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			stubDownHost(t, downHost{lio: tt.lio})
+			dir, err := stateDirPath(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeShape(name, clusterShape{Workers: 1, DiskCount: 0, IQNDate: "2003-01", IPFamily: "ipv4"}); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := runDown(t, append([]string{"--name", name}, tt.args...)...); err != nil {
+				t.Fatalf("down: %v\n%s", err, out)
+			}
+			_, err = os.Stat(dir)
+			if gone := os.IsNotExist(err); gone != tt.gone {
+				t.Errorf("down %q: state directory gone = %v, want %v", tt.args, gone, tt.gone)
+			}
+		})
+	}
+}
+
 // An explicit --workers still names the targets of a cluster with no record.
 func TestDownWithoutARecordHonorsAnExplicitWorkers(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
