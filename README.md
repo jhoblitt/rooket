@@ -715,10 +715,11 @@ Per-cluster state lives in `~/.local/share/rooket/<name>/`:
 - the OSD disk images (`*.img`, exported as iSCSI targets),
 - the cluster's **kubeconfig** — rooket never touches `~/.kube/config`,
 - the local registry's host port (auto-picked from 5001 up, persisted),
-- the shape the cluster was created with (worker count, disks per worker, IQN
-  date, IP family). Any of `--workers`, `--disk-count`, `--iqn-date`, and
-  `--ip-family` you leave unset takes the recorded value. A flag you set that
-  contradicts it is refused by `deploy`, `down`, and `block teardown`, and
+- the shape the cluster was created with or, before that, `block setup` set
+  its disks up for (worker count, disks per worker, IQN date, IP family). Any
+  of `--workers`, `--disk-count`, `--iqn-date`, and `--ip-family` you leave
+  unset takes the recorded value. A flag you set that contradicts it is
+  refused by `deploy`, `down`, and `block teardown`, and
   taken as the new shape by `up`, `cluster create`, and `block setup`. Only
   `up` and `cluster create` take `--ip-family`,
 - the Rook version it deploys, when released, and the configuration directory

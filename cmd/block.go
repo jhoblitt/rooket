@@ -102,8 +102,37 @@ func blockSetupRun(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	shape := clusterShape{Workers: blockSetupWorkers, DiskCount: blockSetupDiskCount, IQNDate: blockSetupIQNDate}
+	if kept, err := kindClusterKeepsShape(blockSetupName, shape); err != nil {
+		return err
+	} else if !kept {
+		if err := recordNewShape(blockSetupName, shape); err != nil {
+			return err
+		}
+	}
 	return blockSetupRunTo(os.Stdout, blockSetupName, dataDir, blockSetupIQNDate,
 		blockSetupWorkers, blockSetupDiskCount, blockSetupDiskSizeGB)
+}
+
+// kindClusterKeepsShape reports whether a kind cluster has another shape
+// recorded than s and may still be there although its kubeconfig is not: an
+// engine lists it, or one that may hold it did not answer. With s recorded in
+// its place, the next up without flags would delete a stopped one to build s.
+func kindClusterKeepsShape(name string, s clusterShape) (bool, error) {
+	kc, err := kubeconfigPath(name)
+	if err != nil {
+		return false, err
+	}
+	if missing, err := isMissing(kc); err != nil || !missing {
+		return !missing, err
+	}
+	rec, ok := readShape(name)
+	s.IPFamily = rec.IPFamily
+	if !ok || rec == s {
+		return false, nil
+	}
+	live, _, failed := liveClusters()
+	return len(live[name]) > 0 || len(failed) > 0, nil
 }
 
 // blockDataDir resolves the disk-image directory — the cluster's state dir by

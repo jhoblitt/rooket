@@ -504,8 +504,9 @@ func TestClusterCreateVMGuestDevicesMissing(t *testing.T) {
 	}}
 	h, f := vmStepHost(t, g)
 	recordedVMCluster(t, f, vm.Running, h.port)
+	before, _ := readShape("c1")
 
-	out, err := runStep(t, createCmd, "--name", "c1")
+	out, err := runStep(t, createCmd, "--name", "c1", "--workers", "2")
 	if err == nil {
 		t.Fatalf("cluster create with the guest's devices missing = nil, want an error\n%s", out)
 	}
@@ -520,8 +521,8 @@ func TestClusterCreateVMGuestDevicesMissing(t *testing.T) {
 		t.Fatal(kerr)
 	}
 	requireFileGone(t, kc)
-	if s, ok := readShape("c1"); ok {
-		t.Errorf("recorded shape %+v for a cluster that was not created", s)
+	if s, _ := readShape("c1"); s != before {
+		t.Errorf("recorded shape %+v for a cluster that was not created, want %+v kept", s, before)
 	}
 }
 
@@ -720,6 +721,65 @@ func TestStepwiseVMFlags(t *testing.T) {
 				t.Errorf("a refused %s left the cluster's lock file (stat: %v)", tc.c.CommandPath(), err)
 			}
 		})
+	}
+}
+
+// The cluster create after a block setup, given no flags, must build the shape
+// the disks were set up for, however the block setup itself ended.
+func TestBlockSetupRecordsTheShape(t *testing.T) {
+	for _, args := range [][]string{nil, {"--vm"}} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			vmStepHost(t, upGuest(t))
+			// The kind cluster's disks are there, so nothing waits for them.
+			byPath := t.TempDir()
+			keep(t, &hostByPathDir)
+			hostByPathDir = func() string { return byPath }
+			for _, d := range iscsiDiskList("c1", "", "2003-01", 2, 2) {
+				if err := os.Symlink("/dev/null", filepath.Join(byPath, iscsiByPathPrefix+d.targetIQN+iscsiByPathSuffix)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := runStep(t, blockSetupCmd, append([]string{"--name", "c1", "--workers", "2", "--disk-count", "2"}, args...)...)
+			want := clusterShape{Workers: 2, DiskCount: 2, IQNDate: "2003-01", IPFamily: cluster.IPv4}
+			if got, ok := readShape("c1"); !ok || got != want {
+				t.Errorf("recorded shape = %+v, %v; want %+v (block setup = %v)\n%s", got, ok, want, err, out)
+			}
+		})
+	}
+}
+
+// cluster create deletes a stopped cluster asked for in another shape, as up
+// does.
+func TestClusterCreateVMRefusesALostShape(t *testing.T) {
+	h, f := vmStepHost(t, upGuest(t))
+	files := recordedVMCluster(t, f, vm.ShutOff, h.port)
+	if err := os.Remove(filepath.Join(filepath.Dir(files.dir), shapeFile)); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runStep(t, createCmd, "--name", "c1")
+	if err == nil || !strings.Contains(err.Error(), "pass the --workers and --disk-count it was created with") {
+		t.Fatalf("cluster create = %v, want the lost shape refused\n%s", err, out)
+	}
+	requireNoCalls(t, f, "start", "dial")
+}
+
+// The next up without flags would delete a stopped kind cluster whose own
+// shape was recorded over, to build the other.
+func TestBlockSetupKeepsTheShapeOfAKindClusterWithoutItsKubeconfig(t *testing.T) {
+	h, _ := vmStepHost(t, upGuest(t))
+	if err := os.WriteFile(filepath.Join(h.root, "bin", "kind"), []byte("#!/bin/sh\necho c1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := clusterShape{Workers: 2, DiskCount: 1, IQNDate: "2003-01", IPFamily: cluster.IPv4}
+	if err := writeShape("c1", want); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runStep(t, blockSetupCmd, "--name", "c1", "--workers", "1")
+	if err != nil {
+		t.Fatalf("block setup: %v\n%s", err, out)
+	}
+	if got, ok := readShape("c1"); !ok || got != want {
+		t.Errorf("recorded shape = %+v, %v; want %+v kept", got, ok, want)
 	}
 }
 

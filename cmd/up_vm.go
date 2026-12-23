@@ -259,22 +259,25 @@ func (u *upVM) start(w io.Writer) error {
 	return nil
 }
 
-// recordShape records the shape of a cluster up is about to create before the
-// minutes that takes, so that an up run again after an interruption builds the
-// cluster that was asked for. A cluster with a kubeconfig is whole, and keeps
-// its record until the guest has settled what becomes of it.
+// recordShape records the shape of a cluster not yet created before the
+// minutes its VM takes (see recordNewShape). A cluster create alone does not:
+// one that finds no disks set up says nothing of the shape they will have. A
+// VM that has been logged in to may hold a whole cluster, whatever became
+// of the host's kubeconfig and record, so its shape is left for guestHalf.run
+// to record once the guest says it holds none.
 func (u *upVM) recordShape() error {
-	if !u.half.block || !u.half.create {
+	if !u.half.block {
 		return nil
 	}
-	kc, err := kubeconfigPath(u.half.name)
+	made, err := vmHasDisks(u.half.name)
 	if err != nil {
 		return err
 	}
-	if missing, err := isMissing(kc); err != nil || !missing {
-		return err
+	r, _ := readVMRecord(u.half.name)
+	if made && !r.Down && !r.NeverLoggedIn {
+		return nil
 	}
-	return writeShape(u.half.name, u.half.shape())
+	return recordNewShape(u.half.name, u.half.shape())
 }
 
 // vmImagesGB is the room a data disk needs beside the OSD disks. The container

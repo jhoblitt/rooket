@@ -1542,6 +1542,59 @@ func TestVMGuestHalfPassesTheShapeOn(t *testing.T) {
 	}
 }
 
+// Refused once block setup has run, a new shape leaves the disks it made
+// behind, on the image of a live OSD among them.
+func TestVMGuestHalfRefusesANewShapeOfARunningCluster(t *testing.T) {
+	const own = `{"workers":3,"diskCount":1,"iqnDate":"2003-01","ipFamily":"ipv4"}`
+	for _, tt := range []struct {
+		name, has string
+		stopped   bool
+		change    func(*guestHalf)
+		refused   bool
+	}{
+		{name: "another IQN date", has: own, change: func(h *guestHalf) { h.iqnDate = "2004-01" }, refused: true},
+		{name: "another worker count", has: own, change: func(h *guestHalf) { h.workers = 2 }, refused: true},
+		{name: "another IP family", has: own, change: func(h *guestHalf) { h.ipFamily = cluster.DualStack }, refused: true},
+		{name: "its own shape", has: own, change: func(*guestHalf) {}},
+		{name: "a stopped cluster", has: own, stopped: true, change: func(h *guestHalf) { h.workers = 2 }},
+		{name: "block setup alone", has: strings.Replace(own, "ipv4", "dual", 1), change: func(h *guestHalf) { h.create, h.ipFamily = false, "" }},
+		{name: "block setup alone in another shape", has: own, change: func(h *guestHalf) { h.create, h.ipFamily, h.workers = false, "", 2 }, refused: true},
+		{name: "no record in the guest", change: func(h *guestHalf) { h.workers = 2 }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			useFakeHypervisor(t, newFakeHypervisor())
+			if err := writeMode("c1", modeVM); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeVMRecord("c1", recordedVM); err != nil {
+				t.Fatal(err)
+			}
+			g := halfGuest(func(cmd string) (fakeGuestReply, bool) {
+				switch {
+				case strings.HasPrefix(cmd, "cat ") && strings.Contains(cmd, "/c1/shape.json"):
+					return fakeGuestReply{stdout: tt.has}, true
+				case strings.HasPrefix(cmd, "podman ps -q --filter label=io.x-k8s.kind.cluster='c1'") && !tt.stopped:
+					return fakeGuestReply{stdout: "3f2a9c1e0b7d"}, true
+				}
+				return fakeGuestReply{}, false
+			})
+			h := upHalfC1()
+			tt.change(&h)
+			err := h.run(t.Context(), g, io.Discard)
+			if (err != nil) != tt.refused {
+				t.Fatalf("guest half = %v, want refused: %v", err, tt.refused)
+			}
+			if tt.refused && !strings.Contains(err.Error(), "is running with 3 worker(s) with 1 disk(s) each, IQN date 2003-01") {
+				t.Errorf("guest half = %v, want it to name the shape the cluster has", err)
+			}
+			if ran := guestRanRooket(g.commands(), "block", "setup"); ran == tt.refused {
+				t.Errorf("block setup ran = %v, want %v", ran, !tt.refused)
+			}
+		})
+	}
+}
+
 // upHalfC1 is up's guest half for cluster c1 as these tests run it: three
 // workers of one 10 GiB disk each, and registry port 5007.
 func upHalfC1() guestHalf {

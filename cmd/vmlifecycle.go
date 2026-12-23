@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -906,7 +907,7 @@ type guestHalf struct {
 //
 // The caller holds the cluster's lock throughout. What is left of an old
 // cluster is first deleted in the guest when the cluster is recorded as down,
-// or when its creation was cut short (see creationCutShort). A cluster recorded
+// or when its creation was cut short (see guestCluster). A cluster recorded
 // as down is recorded as up only once that cleanup has succeeded, so an
 // interrupted cleanup is done again. Then come block setup, when the cluster
 // has disks, and cluster creation, told the ports the host chose and the cache
@@ -924,17 +925,22 @@ func (h guestHalf) run(ctx context.Context, g guestConn, out io.Writer) (err err
 	if !ok {
 		return fmt.Errorf("cluster %q has no record of its VM", name)
 	}
-	clean := r.Down
+	clean, whole := r.Down, false
 	if clean {
 		run.Fprintf(out, "==> deleting what is left of cluster %q in its VM\n", name)
 	} else {
-		cutShort, err := creationCutShort(ctx, g, name)
-		if err != nil {
+		var cutShort bool
+		if whole, cutShort, err = guestCluster(ctx, g, name); err != nil {
 			return err
 		}
 		if cutShort {
 			run.Fprintf(out, "==> cluster %q was not completely created last time; deleting what is left of it in its VM\n", name)
 			clean = true
+		}
+	}
+	if h.block && !whole {
+		if err := recordNewShape(name, h.shape()); err != nil {
+			return err
 		}
 	}
 	if clean {
@@ -960,6 +966,11 @@ func (h guestHalf) run(ctx context.Context, g guestConn, out io.Writer) (err err
 	var gateway string
 	if h.create {
 		if gateway, err = guestGateway(ctx, g); err != nil {
+			return err
+		}
+	}
+	if whole && h.block && h.diskCount > 0 {
+		if err := h.refuseNewShapeOfRunning(ctx, g); err != nil {
 			return err
 		}
 	}
@@ -1019,8 +1030,8 @@ func (h guestHalf) shape() clusterShape {
 	return clusterShape{Workers: h.workers, DiskCount: h.diskCount, IQNDate: h.iqnDate, IPFamily: h.ipFamily}
 }
 
-// creationCutShort reports whether the guest holds a cluster whose creation
-// never finished: kind nodes of the cluster, without a kubeconfig in the guest.
+// guestCluster reports whether the guest holds a whole cluster, and otherwise
+// whether it holds one whose creation never finished: kind nodes of the cluster, without a kubeconfig in the guest.
 // The guest's cluster create would resume those as if they were whole, or
 // refuse them.
 //
@@ -1032,19 +1043,53 @@ func (h guestHalf) shape() clusterShape {
 // it anew, for another worker count or because its device paths changed. The
 // guest's state directory for the cluster tells nothing: block setup makes it,
 // ahead of cluster creation.
-func creationCutShort(ctx context.Context, g guestConn, name string) (bool, error) {
+func guestCluster(ctx context.Context, g guestConn, name string) (whole, cutShort bool, err error) {
 	out, err := g.Output(ctx, guestKubeconfigProbe(name))
 	if err != nil {
-		return false, fmt.Errorf("asking the VM for the kubeconfig of cluster %q: %w", name, err)
+		return false, false, fmt.Errorf("asking the VM for the kubeconfig of cluster %q: %w", name, err)
 	}
 	if strings.TrimSpace(out) != "missing" {
-		return false, nil
+		return true, false, nil
 	}
 	nodes, err := g.Output(ctx, "podman ps -a -q --filter label=io.x-k8s.kind.cluster="+vm.ShellQuote(name))
 	if err != nil {
-		return false, fmt.Errorf("asking the VM whether it holds kind nodes of cluster %q: %w", name, err)
+		return false, false, fmt.Errorf("asking the VM whether it holds kind nodes of cluster %q: %w", name, err)
 	}
-	return nodes != "", nil
+	return false, nodes != "", nil
+}
+
+// refuseNewShapeOfRunning refuses a shape other than the one the guest's
+// cluster was created with while its nodes run. The guest's cluster create
+// refuses it too, but only after block setup has made the disks of the new
+// shape, a second target on a live OSD's image among them.
+func (h guestHalf) refuseNewShapeOfRunning(ctx context.Context, g guestConn) error {
+	data, err := g.Output(ctx, "cat "+vm.ShellQuote(fmt.Sprintf(vmGuestStateDir, h.name)+"/"+shapeFile)+" 2>/dev/null || true")
+	if err != nil {
+		return fmt.Errorf("asking the VM for the shape of cluster %q: %w", h.name, err)
+	}
+	var has clusterShape
+	if json.Unmarshal([]byte(data), &has) != nil {
+		return nil
+	}
+	want := h.shape()
+	if !h.create {
+		want.IPFamily = has.IPFamily // block setup is asked for none
+	}
+	if has == want {
+		return nil
+	}
+	nodes, err := g.Output(ctx, "podman ps -q --filter label=io.x-k8s.kind.cluster="+vm.ShellQuote(h.name))
+	if err != nil {
+		return fmt.Errorf("asking the VM whether cluster %q runs: %w", h.name, err)
+	}
+	if nodes == "" {
+		return nil
+	}
+	describe := func(s clusterShape) string {
+		return fmt.Sprintf("%d worker(s) with %d disk(s) each, IQN date %s and IP family %s", s.Workers, s.DiskCount, s.IQNDate, s.IPFamily)
+	}
+	return fmt.Errorf("cluster %q is running with %s, and this run asks for %s: 'rooket down --name %s' deletes the cluster, and the next up makes the new one",
+		h.name, describe(has), describe(want), h.name)
 }
 
 // guestForgetPorts is the guest command that removes podman's port forwards

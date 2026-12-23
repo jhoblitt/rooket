@@ -75,6 +75,29 @@ func writeShape(name string, s clusterShape) error {
 	return nil
 }
 
+// recordNewShape records the shape s that a command is about to give a cluster
+// not yet created, so that the commands after it, or an up run again after an
+// interruption, build that one: disks set up for one shape and nodes created
+// for another do not fit. Without an IP family, s takes the recorded one. A
+// cluster with a kubeconfig is whole, and keeps the record of the shape it was
+// created with.
+func recordNewShape(name string, s clusterShape) error {
+	kc, err := kubeconfigPath(name)
+	if err != nil {
+		return err
+	}
+	if missing, err := isMissing(kc); err != nil || !missing {
+		return err
+	}
+	if s.IPFamily == "" {
+		s.IPFamily = cluster.IPv4
+		if rec, ok := readShape(name); ok {
+			s.IPFamily = rec.IPFamily
+		}
+	}
+	return writeShape(name, s)
+}
+
 // workerCountChanged reports whether a run asks an existing cluster for a
 // different number of workers than it was created with, and the recorded count
 // when it does.
