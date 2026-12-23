@@ -741,21 +741,27 @@ func initiatorNameCurrent(path, wantIQN string) bool {
 }
 
 // buildISCSISteps generates the privileged steps that:
-//  1. Start iscsid
-//  2. Set the initiator name, if writeInitiator
-//  3. Create fileio backstores, iSCSI targets, LUNs, and ACLs via targetcli
-//  4. Save the targetcli config
-//  5. Restart iscsid, if writeInitiator, to pick up the new name
-//  6. Discover targets and log in to each with iscsiadm, in the order of disks
-//  7. Rescan each target's LUNs with iscsiadm
+//  1. Start iscsid or, if writeInitiator, set the initiator name and restart
+//     iscsid to pick it up
+//  2. Create fileio backstores, iSCSI targets, LUNs, and ACLs via targetcli
+//  3. Save the targetcli config
+//  4. Discover targets and log in to each with iscsiadm, in the order of disks
+//  5. Rescan each target's LUNs with iscsiadm
 func buildISCSISteps(initIQN string, disks []iscsiDisk, sizeGB int, writeInitiator bool) []privStep {
 	steps := []privStep{{argv: []string{"systemctl", "start", "iscsid"}}}
 	if writeInitiator {
-		steps = append(steps, privStep{
-			argv:        []string{"tee", initiatorNamePath},
-			stdinLine:   "InitiatorName=" + initIQN,
-			quietStdout: true,
-		})
+		// The restart comes right after the write, and nothing starts iscsid
+		// before it: a run cut off in between would leave iscsid with the old
+		// name beside a file that has the new one, which no later run would
+		// restart it for, and every login would be refused.
+		steps = []privStep{
+			{
+				argv:        []string{"tee", initiatorNamePath},
+				stdinLine:   "InitiatorName=" + initIQN,
+				quietStdout: true,
+			},
+			{argv: []string{"systemctl", "restart", "iscsid"}, settle: time.Second},
+		}
 	}
 	// These create steps tolerate "already exists" on a re-run, but that is
 	// not the only way targetcli can fail: an unrelated stale backstore (e.g.
@@ -774,9 +780,6 @@ func buildISCSISteps(initIQN string, disks []iscsiDisk, sizeGB int, writeInitiat
 		)
 	}
 	steps = append(steps, privStep{argv: []string{"targetcli", "saveconfig"}})
-	if writeInitiator {
-		steps = append(steps, privStep{argv: []string{"systemctl", "restart", "iscsid"}, settle: time.Second})
-	}
 	steps = append(steps, privStep{argv: []string{"iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", "127.0.0.1"}})
 	// One at a time: the kernel names disks in the order they appear, and one
 	// login to all the targets has them appear in any. Node containers are bound

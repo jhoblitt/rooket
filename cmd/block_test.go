@@ -216,6 +216,14 @@ func TestBuildISCSIScriptInitiatorWriteGatesRestart(t *testing.T) {
 		t.Error("writeInitiator=true omitted the iscsid restart")
 	}
 
+	// A run cut off between the two leaves iscsid with the old name, and no
+	// later run restarts it: nothing may come between them, nor start iscsid
+	// with the old name first.
+	if !slices.Equal(with[0].argv, []string{"tee", "/etc/iscsi/initiatorname.iscsi"}) ||
+		!slices.Equal(with[1].argv, []string{"systemctl", "restart", "iscsid"}) {
+		t.Errorf("the steps begin with %q and %q, want the write and then the restart", with[0].argv, with[1].argv)
+	}
+
 	without := buildISCSISteps(initIQN, disks, 10, false)
 	if has(without, "tee", "/etc/iscsi/initiatorname.iscsi") {
 		t.Error("writeInitiator=false emitted the tee step")
