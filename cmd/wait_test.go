@@ -304,6 +304,43 @@ func TestWaitKeepsPollingThroughAFailedQuery(t *testing.T) {
 	}
 }
 
+// A toolbox that read the list of mons before there were any never finds them,
+// however long the wait. One restart is all it can need, and a cluster still
+// coming up needs none.
+func TestWaitRestartsAToolboxWithoutMons(t *testing.T) {
+	const restart = "-n rook-ceph rollout restart deploy/rook-ceph-tools"
+	lost := func(phase string) map[string]kubectlAnswer {
+		p := readyCluster()
+		p[cephClusterQuery] = kubectlAnswer{out: cephClusterInPhase(phase)}
+		p[cephStatusQuery] = kubectlAnswer{err: errors.New("exit status 2: [errno 2] RADOS object not found (error connecting to the cluster)")}
+		p[restart] = kubectlAnswer{}
+		return p
+	}
+	repeat := func(n int, p map[string]kubectlAnswer) []map[string]kubectlAnswer {
+		return slices.Repeat([]map[string]kubectlAnswer{p}, n)
+	}
+	for _, tt := range []struct {
+		name  string
+		polls []map[string]kubectlAnswer
+		want  int
+	}{
+		{"for a minute and more", repeat(20, lost("Ready")), 1},
+		{"for less than a minute", repeat(6, lost("Ready")), 0},
+		{"twice for less than a minute", slices.Concat(repeat(5, lost("Ready")), repeat(1, lost("Progressing")), repeat(5, lost("Ready"))), 0},
+		{"in a cluster still coming up", repeat(20, lost("Progressing")), 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newWaitHarness(append(tt.polls, readyCluster())...)
+			if err := h.waiter().wait("alpha", 20*time.Minute); err != nil {
+				t.Fatalf("wait: %v", err)
+			}
+			if got := h.count(restart); got != tt.want {
+				t.Errorf("restarted the toolbox %d times, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 // podsTable is `kubectl -n rook-ceph get pods -o wide` partway to ready.
 const podsTable = `NAME                                           READY   STATUS             RESTARTS     AGE   IP           NODE            NOMINATED NODE   READINESS GATES
 rook-ceph-mon-a-6b7d9c8f5-abcde                2/2     Running            0            20m   10.89.0.5    alpha-worker    <none>           <none>

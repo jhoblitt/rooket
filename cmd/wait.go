@@ -141,12 +141,23 @@ func (w readyWaiter) wait(name string, timeout time.Duration) error {
 	deadline := start.Add(timeout)
 	run.Fprintf(w.out, "==> waiting up to %s for cluster %q to be ready for clients\n", timeout, name)
 	var last []string
+	var lostSince time.Time // when the toolbox first had no mons, in a row
+	restarted := false
 	for {
 		r := w.observe()
 		if r.phaseErr != nil {
 			if err := w.off(); err != nil {
 				return err
 			}
+		}
+		switch {
+		case !toolboxLostMons(r):
+			lostSince = time.Time{}
+		case lostSince.IsZero():
+			lostSince = w.now()
+		case !restarted && w.now().Sub(lostSince) >= toolboxLostLimit:
+			restarted = true
+			w.restartToolbox()
 		}
 		unmet := unmetConditions(r)
 		if len(unmet) == 0 {
@@ -165,6 +176,29 @@ func (w readyWaiter) wait(name string, timeout time.Duration) error {
 				name, took, timeout, strings.Join(unmet, "\n  - "))
 		}
 		w.sleep(min(w.interval, left))
+	}
+}
+
+// toolboxLostLimit is how long the toolbox may go without mons in a cluster
+// that is Ready before the wait restarts it. The toolbox reads new ones within
+// seconds.
+const toolboxLostLimit = time.Minute
+
+// toolboxLostMons reports whether ceph, run in the toolbox, knows no mon of a
+// cluster that Rook says is Ready. A toolbox that starts in the moment the
+// mons are first published can read the empty list from before, take the new
+// one for what it has read, and stay without mons for good.
+func toolboxLostMons(r readiness) bool {
+	return r.phase == readyPhase && r.statusErr != nil && strings.Contains(r.statusErr.Error(), "RADOS object not found")
+}
+
+// restartToolbox has the toolbox read the cluster's mons anew.
+func (w readyWaiter) restartToolbox() {
+	run.Fprintf(w.out, "==> the toolbox has not found the mons of a cluster that is Ready for %s; restarting it\n", toolboxLostLimit)
+	ctx, cancel := w.budget(w.pollBudget)
+	defer cancel()
+	if _, err := w.query(ctx, fmt.Sprintf("its %s budget", w.pollBudget), "-n", "rook-ceph", "rollout", "restart", "deploy/rook-ceph-tools"); err != nil {
+		run.Fprintf(w.out, "warning: could not restart the toolbox: %s\n", shortErr(err))
 	}
 }
 
