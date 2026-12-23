@@ -141,6 +141,7 @@ type waitHarness struct {
 	now   time.Time
 	slept []time.Duration
 	calls []string
+	off   error // what the cluster's VM not running is reported with
 	out   bytes.Buffer
 	diag  bytes.Buffer
 }
@@ -175,6 +176,7 @@ func (h *waitHarness) kubectl(ctx context.Context, args ...string) (string, erro
 func (h *waitHarness) waiter() readyWaiter {
 	return readyWaiter{
 		kubectl:    h.kubectl,
+		off:        func() error { return h.off },
 		now:        func() time.Time { return h.now },
 		sleep:      func(d time.Duration) { h.slept = append(h.slept, d); h.now = h.now.Add(d) },
 		interval:   10 * time.Second,
@@ -299,6 +301,43 @@ func TestWaitKeepsPollingThroughAFailedQuery(t *testing.T) {
 	}
 	if strings.Contains(lines[0], "exit status") {
 		t.Errorf("not-ready line = %q, want the failure in short form", lines[0])
+	}
+}
+
+// A toolbox that read the list of mons before there were any never finds them,
+// however long the wait. One restart is all it can need, and a cluster still
+// coming up needs none.
+func TestWaitRestartsAToolboxWithoutMons(t *testing.T) {
+	const restart = "-n rook-ceph rollout restart deploy/rook-ceph-tools"
+	lost := func(phase string) map[string]kubectlAnswer {
+		p := readyCluster()
+		p[cephClusterQuery] = kubectlAnswer{out: cephClusterInPhase(phase)}
+		p[cephStatusQuery] = kubectlAnswer{err: errors.New("exit status 2: [errno 2] RADOS object not found (error connecting to the cluster)")}
+		p[restart] = kubectlAnswer{}
+		return p
+	}
+	repeat := func(n int, p map[string]kubectlAnswer) []map[string]kubectlAnswer {
+		return slices.Repeat([]map[string]kubectlAnswer{p}, n)
+	}
+	for _, tt := range []struct {
+		name  string
+		polls []map[string]kubectlAnswer
+		want  int
+	}{
+		{"for a minute and more", repeat(20, lost("Ready")), 1},
+		{"for less than a minute", repeat(6, lost("Ready")), 0},
+		{"twice for less than a minute", slices.Concat(repeat(5, lost("Ready")), repeat(1, lost("Progressing")), repeat(5, lost("Ready"))), 0},
+		{"in a cluster still coming up", repeat(20, lost("Progressing")), 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newWaitHarness(append(tt.polls, readyCluster())...)
+			if err := h.waiter().wait("alpha", 20*time.Minute); err != nil {
+				t.Fatalf("wait: %v", err)
+			}
+			if got := h.count(restart); got != tt.want {
+				t.Errorf("restarted the toolbox %d times, want %d", got, tt.want)
+			}
+		})
 	}
 }
 

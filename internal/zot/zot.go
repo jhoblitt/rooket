@@ -33,6 +33,8 @@ const (
 type Storage struct {
 	RootDirectory string `json:"rootDirectory"`
 	GC            bool   `json:"gc"`
+	// Commit has zot flush each file to the disk before it goes on.
+	Commit bool `json:"commit,omitempty"`
 }
 
 type HTTP struct {

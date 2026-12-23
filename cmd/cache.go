@@ -26,8 +26,9 @@ func cacheConfigPath() (string, error) {
 
 // setupCache writes the zot config and starts the shared cache container,
 // recreating an existing container when the generated config has changed (a
-// rooket upgrade adding an upstream, say). Only the container is replaced: the
-// named volume carries the cached blobs across the recreation.
+// rooket upgrade adding an upstream, say), and puts it on the kind network if
+// the host has one. Only the container is replaced: the named volume carries
+// the cached blobs across the recreation.
 //
 // Concurrent 'rooket up' runs converge here rather than serialize: identical
 // binaries generate byte-identical config, so the recreate branch is not taken
@@ -63,11 +64,22 @@ func setupCache(out io.Writer) error {
 		}
 	}
 
-	return cache.Create(out, cache.Config{
+	// A VM cluster may have created the cache before the host had a kind
+	// network, and a kind cluster's nodes reach the cache only over it.
+	const network = "kind"
+	if err := cache.Create(out, cache.Config{
 		Engine:         containerEngine,
-		Network:        "kind",
+		Network:        network,
 		HostConfigPath: path,
-	})
+	}); err != nil {
+		return err
+	}
+	// The cache runs, so the cluster is wired to it as it always was: a node
+	// that cannot reach it pulls from upstream.
+	if err := cache.EnsureOnNetwork(out, containerEngine, network); err != nil {
+		run.Fprintf(out, "warning: %v; a kind cluster's nodes may not reach the cache, and would then pull from upstream\n", err)
+	}
+	return nil
 }
 
 // teardownCache removes the shared cache container and its volume. It is only

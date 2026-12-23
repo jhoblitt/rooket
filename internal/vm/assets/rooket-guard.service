@@ -1,0 +1,19 @@
+# Loads rooket's guard, /usr/local/sbin/rooket-guard, at every boot. It fails
+# when it cannot, and rooket checks from the host that the guard's table is
+# loaded before it uses the guest.
+[Unit]
+Description=rooket's guard on what the guest can reach
+# The guard reads the default route, which the network brings. sshd waits
+# for it, so the host cannot log in before the guard has loaded; if the guard
+# fails, sshd starts anyway and the host refuses the guest.
+Wants=network-online.target
+After=network-online.target
+Before=multi-user.target sshd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rooket-guard
+
+[Install]
+WantedBy=multi-user.target

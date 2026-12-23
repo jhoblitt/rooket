@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 
@@ -43,6 +44,11 @@ the kernel still holds for it, plus those of the workers an explicit --workers
 names. A cluster with nothing left at all is reported as not found, and down
 succeeds, so a teardown is safe to repeat.
 
+A cluster that runs in a VM (see 'rooket up --help') is taken down with its
+VM: down shuts the VM down, keeping its disks for the next up, and
+--delete-disks removes the VM, its disks and the cluster's state dir, needing
+no root. --skip-cluster and --skip-block do not apply to it.
+
 The shared OCI pull-through cache is host-wide, not per-cluster: it is what
 makes the next 'up' — in this clone or any other — skip re-downloading upstream
 images, so no teardown touches it unless you pass --delete-cache. That flag is
@@ -58,7 +64,11 @@ foreign 'kind create cluster' is left alone (add --include-unmanaged to sweep
 those too). It prompts with the full plan first; --force skips the prompt and
 --dry-run stops at it. With --delete-disks all iSCSI target teardowns are
 batched into a single privileged run, so freeing the whole machine costs at
-most one prompt (or none, with rooket's sudoers rule installed).
+most one prompt (or none, with rooket's sudoers rule installed). A cluster
+that runs in a VM is taken down as down takes it down: its VM is shut down or,
+with --delete-disks, removed with its disks, and --delete-disks also removes
+the VMs rooket made for clusters that no longer have a state directory. A VM
+rooket did not create is never touched.
 
 Example:
   rooket down                      # cluster gone, disks kept: no root needed
@@ -95,6 +105,14 @@ Example:
 			return err
 		}
 		defer release()
+		if isVM(downName) {
+			return downVM(downName)
+		}
+		if isLeftoverVM(downName) {
+			// With no state directory, nothing is left for its lock file to guard.
+			removeClusterLockOnRelease(downName)
+			return downVM(downName)
+		}
 		if err := useRecordedShape(downName, cmd.Flags().Changed, matchShape, &downWorkers, &downDiskCount, &downIQNDate); err != nil {
 			return err
 		}
@@ -124,7 +142,10 @@ Example:
 		// images: removing them is the only step that needs root, and keeping
 		// them lets the next up skip its privileged block setup too. So a plain
 		// down leaves them alone; --delete-disks is the full, privileged teardown.
-		if downSkipBlock || downDiskCount == 0 || !downDeleteDisks {
+		if downDeleteDisks && !downSkipBlock && !downSkipCluster && downDiskCount == 0 && !hasLIODisks(downName, downIQNDate) {
+			run.Printf("==> [2/2] block teardown (skipped; the cluster has no disks)\n")
+			removeStateDir(downName)
+		} else if downSkipBlock || downDiskCount == 0 || !downDeleteDisks {
 			run.Printf("==> [2/2] block teardown (skipped; disk images and iSCSI targets preserved — pass --delete-disks to remove them)\n")
 		} else {
 			run.Printf("==> [2/2] block teardown\n")
@@ -140,28 +161,102 @@ Example:
 			// With the disks gone, the cluster's state dir holds only leftovers
 			// (kubeconfig, registry-port marker) — remove it entirely.
 			if downDeleteDisks {
-				if dir, err := stateDirPath(downName); err == nil {
-					if err := os.RemoveAll(dir); err != nil {
-						run.Printf("warning: remove state dir %s: %v\n", dir, err)
-					} else {
-						run.Printf("removed state dir %s\n", dir)
-						removeClusterLockOnRelease(downName)
-					}
-				}
+				removeStateDir(downName)
 			}
 		}
 
-		if downDeleteCache {
-			if err := removeSharedCache(); err != nil {
+		return finishDown()
+	},
+}
+
+// downVM is down for a VM cluster, whose cluster and disks are taken down
+// together, inside its VM: it stops the VM or, with --delete-disks, forces it
+// off and removes it, and then the cluster's state. Removing a VM needs
+// nothing of its guest, so it is not first asked to power off.
+//
+// A cluster that never had a VM (see neverHadVM), as when an up stopped short
+// of making one on a host without libvirt, is not asked of libvirt, so such a
+// cluster can be cleared on any host.
+func downVM(name string) error {
+	for _, skip := range []struct {
+		set  bool
+		flag string
+	}{{downSkipCluster, "--skip-cluster"}, {downSkipBlock, "--skip-block"}} {
+		if skip.set {
+			return fmt.Errorf("%s does not apply to cluster %q, which runs in a VM: "+
+				"a VM cluster's cluster and disks are taken down together, inside its VM", skip.flag, name)
+		}
+	}
+	domains, err := recordedDomains()
+	if err != nil {
+		return err
+	}
+	dir, err := stateDirPath(name)
+	if err != nil {
+		return err
+	}
+	never, err := neverHadVM(domains, name, dir)
+	if err != nil {
+		return err
+	}
+	hasVM := !never
+	switch {
+	case !hasVM:
+		run.Printf("==> [1/2] VM stop (skipped; cluster %q has never had a VM)\n", name)
+	case downDeleteDisks:
+		run.Printf("==> [1/2] VM stop (skipped; --delete-disks forces the VM off)\n")
+	default:
+		run.Printf("==> [1/2] VM stop\n")
+		if err := vmStop(context.Background(), os.Stdout, name); err != nil {
+			return err
+		}
+	}
+	if !downDeleteDisks {
+		run.Printf("==> [2/2] VM removal (skipped; the VM and its disks preserved — pass --delete-disks to remove them)\n")
+	} else {
+		run.Printf("==> [2/2] VM removal\n")
+		if hasVM {
+			if err := vmRemove(os.Stdout, name); err != nil {
 				return err
 			}
-		} else {
-			noteCachePreserved(os.Stdout)
 		}
+		removeStateDir(name)
+	}
+	return finishDown()
+}
 
-		run.Printf("\nrooket down complete.\n")
-		return nil
-	},
+// hasLIODisks reports whether the host serves an iSCSI disk of the cluster,
+// whose image is in the cluster's state directory.
+func hasLIODisks(name, iqnDate string) bool {
+	return len(lioDisks(hostLIORoot(), name, iqnDate)) > 0
+}
+
+// removeStateDir removes the cluster's state directory and, once it is gone,
+// has the release of the cluster's lock remove its lock file too.
+func removeStateDir(name string) {
+	if dir, err := stateDirPath(name); err == nil {
+		if err := os.RemoveAll(dir); err != nil {
+			run.Printf("warning: remove state dir %s: %v\n", dir, err)
+		} else {
+			run.Printf("removed state dir %s\n", dir)
+			removeClusterLockOnRelease(name)
+		}
+	}
+}
+
+// finishDown is the end of a down of one cluster: the host-wide cache, then
+// the closing line.
+func finishDown() error {
+	if downDeleteCache {
+		if err := removeSharedCache(); err != nil {
+			return err
+		}
+	} else {
+		noteCachePreserved(os.Stdout)
+	}
+
+	run.Printf("\nrooket down complete.\n")
+	return nil
 }
 
 // removeSharedCache is down's --delete-cache step. The cache is host-wide, so

@@ -18,8 +18,38 @@ import (
 	"github.com/jhoblitt/rooket/internal/zot"
 )
 
+// A changed config recreates the registry and drops its images, so what every
+// kind cluster has must stay as it is, byte for byte.
+func TestGenerateConfigCommit(t *testing.T) {
+	const today = `{
+  "distSpecVersion": "1.1.1",
+  "storage": {
+    "rootDirectory": "/var/lib/zot",
+    "gc": true
+  },
+  "http": {
+    "address": "0.0.0.0",
+    "port": "5000",
+    "compat": [
+      "docker2s2"
+    ]
+  },
+  "log": {
+    "level": "info"
+  }
+}`
+	for commit, want := range map[bool]string{
+		false: today,
+		true:  strings.Replace(today, `"gc": true`, "\"gc\": true,\n    \"commit\": true", 1),
+	} {
+		if got, err := GenerateConfig(commit); err != nil || string(got) != want {
+			t.Errorf("GenerateConfig(%v) = %s, %v; want %s", commit, got, err, want)
+		}
+	}
+}
+
 func TestGenerateConfig(t *testing.T) {
-	raw, err := GenerateConfig()
+	raw, err := GenerateConfig(false)
 	if err != nil {
 		t.Fatalf("GenerateConfig: %v", err)
 	}
@@ -105,6 +135,24 @@ func TestRunArgs(t *testing.T) {
 	cfg.Network = ""
 	if joined := strings.Join(runArgs(cfg, "abc123"), " "); strings.Contains(joined, "--network") {
 		t.Errorf("empty Network must add no --network flag:\n%s", joined)
+	}
+}
+
+func TestRunArgsListenAddrDefault(t *testing.T) {
+	args := runArgs(Config{Name: "r", HostPort: 5007}, "abc123")
+	i := slices.Index(args, "127.0.0.1:5007:5000")
+	if i < 1 || args[i-1] != "-p" {
+		t.Errorf("want -p 127.0.0.1:5007:5000 in %v", args)
+	}
+}
+
+func TestRunArgsListenAddrAll(t *testing.T) {
+	args := runArgs(Config{Name: "r", HostPort: 5007, ListenAddr: "0.0.0.0"}, "abc123")
+	if !slices.Contains(args, "0.0.0.0:5007:5000") {
+		t.Errorf("want 0.0.0.0:5007:5000 in %v", args)
+	}
+	if slices.Contains(args, "127.0.0.1:5007:5000") {
+		t.Errorf("loopback publish must be replaced, got %v", args)
 	}
 }
 

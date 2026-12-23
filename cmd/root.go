@@ -15,10 +15,11 @@ import (
 // engineFlag is the raw --engine value; containerEngine is the validated engine
 // resolved once in PersistentPreRunE and read by every subcommand.
 var (
-	engineFlag      string
-	containerEngine engine.Engine
-	timestampsFlag  bool
-	colorFlag       string
+	engineFlag       string
+	containerEngine  engine.Engine
+	timestampsFlag   bool
+	colorFlag        string
+	dieWithStdinFlag bool
 )
 
 var rootCmd = &cobra.Command{
@@ -41,7 +42,7 @@ or $ROOKET_ENGINE) to create:
 	// execute prints a failed command's error; cobra would print it as well.
 	SilenceErrors: true,
 	PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-		if err := acceptCommandLine(cmd); err != nil {
+		if err := beginCommand(cmd); err != nil {
 			return err
 		}
 		run.SetTimestamps(timestampsFlag)
@@ -88,6 +89,9 @@ func Execute() {
 func execute(stderr io.Writer) error {
 	cmd, err := rootCmd.ExecuteC()
 	if err != nil {
+		if dieWithStdinFlag {
+			fmt.Fprint(stderr, guestFailed)
+		}
 		fmt.Fprintln(stderr, err)
 		// rooket has no Run, so cobra pins two failures on it: a flag it could
 		// not parse, already answered with the usage, and a command line that
@@ -100,10 +104,25 @@ func execute(stderr io.Writer) error {
 	return err
 }
 
+// beginCommand is the first thing every PersistentPreRunE does. Cobra runs
+// only the nearest one, so a hook in place of the root's must call it too, or
+// the flags it honours are silently ignored under that hook's commands. For
+// --die-with-stdin it starts the watch before anything is started, so that
+// all of it is in rooket's process group.
+func beginCommand(cmd *cobra.Command) error {
+	if err := acceptCommandLine(cmd); err != nil {
+		return err
+	}
+	if dieWithStdinFlag {
+		return dieWithStdin(os.Stdin)
+	}
+	return nil
+}
+
 // acceptCommandLine finishes checking cmd's command line, then turns off the
 // usage listing for cmd: any failure after that is the command's own, not a
-// usage mistake. The PersistentPreRunE hooks call it first, because cobra
-// checks required flags and flag groups only after them.
+// usage mistake. beginCommand calls it first, because cobra checks required
+// flags and flag groups only after the PersistentPreRunE hooks.
 func acceptCommandLine(cmd *cobra.Command) error {
 	if err := cmd.ValidateRequiredFlags(); err != nil {
 		return err
@@ -128,6 +147,13 @@ func init() {
 		"prefix rooket-emitted lines (command traces, step banners) with elapsed time (also via $ROOKET_TIMESTAMPS)")
 	rootCmd.PersistentFlags().StringVar(&colorFlag, "color", "auto",
 		"colorize rooket's own status output: auto (a terminal only), always, or never")
+	// A host running rooket in its VM sets it and holds the input open while
+	// its own command lives. kubectl and helm hand their arguments, this flag
+	// included, to those tools unparsed, so it is not honoured there; the host
+	// never runs either in a guest.
+	rootCmd.PersistentFlags().BoolVar(&dieWithStdinFlag, "die-with-stdin", false,
+		"when standard input ends, terminate rooket and everything it started")
+	_ = rootCmd.PersistentFlags().MarkHidden("die-with-stdin")
 }
 
 // envTruthy reports whether an environment variable is set to anything other

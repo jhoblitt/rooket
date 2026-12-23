@@ -57,12 +57,20 @@ Privilege requirements: targetcli, iscsiadm, and systemctl require root.
 rooket runs itemized through sudo -n when a passwordless grant is available
 (rooket's own rule, installed via 'rooket sudoers install', or any other
 passwordless sudo), otherwise falls back to a single pkexec prompt.
+
+For a cluster that runs in a VM — one recorded as such, or a new one given
+--vm or $ROOKET_VM=1 (see 'rooket up --help') — setup makes the VM exist and
+run, and the disk images, iSCSI targets and block devices are made inside it,
+needing no root on the host.
 `,
 	RunE: blockSetupRun,
 }
 
 func blockSetupRun(cmd *cobra.Command, _ []string) error {
 	if err := checkShapeFlags(cmd, 1); err != nil {
+		return err
+	}
+	if err := checkVMSizeFlags(cmd); err != nil {
 		return err
 	}
 	name, err := clusterName(blockSetupName)
@@ -75,6 +83,10 @@ func blockSetupRun(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	defer release()
+	mode, err := stepwiseMode(cmd, blockSetupName, refuseBlockSetupVMFlags)
+	if err != nil {
+		return err
+	}
 	if err := useRecordedShape(blockSetupName, cmd.Flags().Changed, reshape,
 		&blockSetupWorkers, &blockSetupDiskCount, &blockSetupIQNDate); err != nil {
 		return err
@@ -83,12 +95,44 @@ func blockSetupRun(cmd *cobra.Command, _ []string) error {
 	if err := validateIQNDate(blockSetupIQNDate); err != nil {
 		return err
 	}
+	if mode == modeVM {
+		return blockSetupVM(cmd, blockSetupName)
+	}
 	dataDir, err := blockDataDir(blockSetupName, blockSetupDataDir)
 	if err != nil {
 		return err
 	}
+	shape := clusterShape{Workers: blockSetupWorkers, DiskCount: blockSetupDiskCount, IQNDate: blockSetupIQNDate}
+	if kept, err := kindClusterKeepsShape(blockSetupName, shape); err != nil {
+		return err
+	} else if !kept {
+		if err := recordNewShape(blockSetupName, shape); err != nil {
+			return err
+		}
+	}
 	return blockSetupRunTo(os.Stdout, blockSetupName, dataDir, blockSetupIQNDate,
 		blockSetupWorkers, blockSetupDiskCount, blockSetupDiskSizeGB)
+}
+
+// kindClusterKeepsShape reports whether a kind cluster has another shape
+// recorded than s and may still be there although its kubeconfig is not: an
+// engine lists it, or one that may hold it did not answer. With s recorded in
+// its place, the next up without flags would delete a stopped one to build s.
+func kindClusterKeepsShape(name string, s clusterShape) (bool, error) {
+	kc, err := kubeconfigPath(name)
+	if err != nil {
+		return false, err
+	}
+	if missing, err := isMissing(kc); err != nil || !missing {
+		return !missing, err
+	}
+	rec, ok := readShape(name)
+	s.IPFamily = rec.IPFamily
+	if !ok || rec == s {
+		return false, nil
+	}
+	live, _, failed := liveClusters()
+	return len(live[name]) > 0 || len(failed) > 0, nil
 }
 
 // blockDataDir resolves the disk-image directory — the cluster's state dir by
@@ -402,6 +446,10 @@ Privilege requirements: iscsiadm and targetcli require root. rooket runs
 itemized through sudo -n when a passwordless grant is available (rooket's own
 rule, installed via 'rooket sudoers install', or any other passwordless sudo),
 otherwise falls back to a single pkexec prompt.
+
+A cluster that runs in a VM (see 'rooket up --help') keeps its disks in its
+VM, which keeps or removes them as a whole, so teardown refuses it: 'rooket
+down --delete-disks' removes them.
 `,
 	RunE: blockTeardownRun,
 }
@@ -418,6 +466,9 @@ func blockTeardownRun(cmd *cobra.Command, _ []string) error {
 	name, err := clusterName(blockTeardownName)
 	if err != nil {
 		return err
+	}
+	if isVM(name) {
+		return fmt.Errorf("cluster %q runs in a VM, whose disks are kept or removed as a whole: use 'rooket down --delete-disks'", name)
 	}
 	blockTeardownName = name
 	release, err := LockCluster(blockTeardownName)
@@ -719,21 +770,27 @@ func initiatorNameCurrent(path, wantIQN string) bool {
 }
 
 // buildISCSISteps generates the privileged steps that:
-//  1. Start iscsid
-//  2. Set the initiator name, if writeInitiator
-//  3. Create fileio backstores, iSCSI targets, LUNs, and ACLs via targetcli
-//  4. Save the targetcli config
-//  5. Restart iscsid, if writeInitiator, to pick up the new name
-//  6. Discover targets and log in with iscsiadm
-//  7. Rescan each target's LUNs with iscsiadm
+//  1. Start iscsid or, if writeInitiator, set the initiator name and restart
+//     iscsid to pick it up
+//  2. Create fileio backstores, iSCSI targets, LUNs, and ACLs via targetcli
+//  3. Save the targetcli config
+//  4. Discover targets and log in to each with iscsiadm, in the order of disks
+//  5. Rescan each target's LUNs with iscsiadm
 func buildISCSISteps(initIQN string, disks []iscsiDisk, sizeGB int, writeInitiator bool) []privStep {
 	steps := []privStep{{argv: []string{"systemctl", "start", "iscsid"}}}
 	if writeInitiator {
-		steps = append(steps, privStep{
-			argv:        []string{"tee", initiatorNamePath},
-			stdinLine:   "InitiatorName=" + initIQN,
-			quietStdout: true,
-		})
+		// The restart comes right after the write, and nothing starts iscsid
+		// before it: a run cut off in between would leave iscsid with the old
+		// name beside a file that has the new one, which no later run would
+		// restart it for, and every login would be refused.
+		steps = []privStep{
+			{
+				argv:        []string{"tee", initiatorNamePath},
+				stdinLine:   "InitiatorName=" + initIQN,
+				quietStdout: true,
+			},
+			{argv: []string{"systemctl", "restart", "iscsid"}, settle: time.Second},
+		}
 	}
 	// These create steps tolerate "already exists" on a re-run, but that is
 	// not the only way targetcli can fail: an unrelated stale backstore (e.g.
@@ -752,13 +809,14 @@ func buildISCSISteps(initIQN string, disks []iscsiDisk, sizeGB int, writeInitiat
 		)
 	}
 	steps = append(steps, privStep{argv: []string{"targetcli", "saveconfig"}})
-	if writeInitiator {
-		steps = append(steps, privStep{argv: []string{"systemctl", "restart", "iscsid"}, settle: time.Second})
+	steps = append(steps, privStep{argv: []string{"iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", "127.0.0.1"}})
+	// One at a time: the kernel names disks in the order they appear, and one
+	// login to all the targets has them appear in any. Node containers are bound
+	// to those names, so disks that come back in another order after a restart
+	// cost the cluster (see cluster.CheckDevices).
+	for _, d := range disks {
+		steps = append(steps, privStep{argv: []string{"iscsiadm", "-m", "node", "-T", d.targetIQN, "--login"}, ignoreErr: true})
 	}
-	steps = append(steps,
-		privStep{argv: []string{"iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", "127.0.0.1"}},
-		privStep{argv: []string{"iscsiadm", "-m", "node", "--login"}, ignoreErr: true},
-	)
 	// --login is a no-op on a target the initiator already has a session
 	// with: it prints nothing and scans nothing. So a target created (or
 	// given a new LUN) after that session was established — e.g. a prior run
@@ -837,6 +895,7 @@ func init() {
 	rootCmd.AddCommand(blockCmd)
 	blockCmd.AddCommand(blockSetupCmd)
 	blockCmd.AddCommand(blockTeardownCmd)
+	blockCmd.AddCommand(blockResolveCmd)
 
 	blockSetupCmd.Flags().StringVar(&blockSetupName, "name", "", "cluster name (used in iSCSI IQN naming)")
 	blockSetupCmd.Flags().IntVar(&blockSetupWorkers, "workers", 3, "number of workers; unset, an existing cluster's recorded value")
@@ -844,6 +903,7 @@ func init() {
 	blockSetupCmd.Flags().IntVar(&blockSetupDiskSizeGB, "disk-size", 10, "disk size in GiB")
 	blockSetupCmd.Flags().StringVar(&blockSetupDataDir, "data-dir", "", "directory for disk images (default: ~/.local/share/rooket/<name>)")
 	blockSetupCmd.Flags().StringVar(&blockSetupIQNDate, "iqn-date", "2003-01", "date component for IQNs (YYYY-MM); unset, an existing cluster's recorded value")
+	addVMFlags(blockSetupCmd)
 
 	blockTeardownCmd.Flags().StringVar(&blockTeardownName, "name", "", "cluster name (used in iSCSI IQN naming)")
 	blockTeardownCmd.Flags().IntVar(&blockTeardownWorkers, "workers", 3, "number of workers; unset, the cluster's recorded value, which a set flag must match")

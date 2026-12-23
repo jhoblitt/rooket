@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/jhoblitt/rooket/internal/engine"
-	"github.com/jhoblitt/rooket/internal/registry"
 	"github.com/jhoblitt/rooket/internal/run"
 )
 
@@ -371,7 +370,7 @@ func expectedStampImages(stamp *buildStamp, port int, namespace, tagOverride, gi
 //     is not current (registry recreated, ref/tag changed, digest gone) —
 //     re-pushing the stamped local source images suffices.
 //   - reason and nil: run make.
-func buildSkipCheck(out io.Writer, fp treeFP, fpErr error, stamp *buildStamp, eng engine.Engine, dir, name string, port int, namespace, tagOverride, gitRef string) (string, []stampImage) {
+func buildSkipCheck(out io.Writer, fp treeFP, fpErr error, stamp *buildStamp, dir, name string, port int, namespace, tagOverride, gitRef string) (string, []stampImage) {
 	if fpErr != nil {
 		return fmt.Sprintf("fingerprint unavailable: %v", fpErr), nil
 	}
@@ -395,7 +394,7 @@ func buildSkipCheck(out io.Writer, fp treeFP, fpErr error, stamp *buildStamp, en
 	if err != nil {
 		return err.Error(), nil
 	}
-	if !registryRunningWithPort(out, eng, registry.ContainerName(name), port) {
+	if !registryUp(out, name, port) {
 		return "cluster registry not running on the expected port", expected
 	}
 	for i, img := range expected {

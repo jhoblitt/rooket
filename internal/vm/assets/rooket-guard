@@ -1,0 +1,110 @@
+#!/bin/sh
+# rooket-guard keeps a VM-mode guest, and the kind nodes in it, from the
+# host's loopback and from private-address networks. passt maps the guest's
+# gateway to the host's loopback, where the host's sshd, the iSCSI portal and
+# other clusters' API, registry and forwarded SSH ports listen, and lets the
+# guest connect to the host's other addresses and to whatever the host can
+# reach. It drops new connections to the gateway, except DNS and the shared
+# image cache, and to private, link-local and carrier-grade NAT IPv4
+# addresses and unique-local and link-local IPv6 addresses. It does not drop
+# public IPv4 or global IPv6 addresses: a host address or a network that is
+# public stays reachable from the guest, as the internet is, and DNS is
+# allowed to any address. It concerns only what leaves through the guest's
+# interface: traffic between the guest, its nodes and its pods is untouched.
+# It guards against accidents; root in the guest can remove it.
+#
+# With --follow it loads the rules again whenever the IPv6 gateway changes,
+# and does not end.
+set -eu
+
+nl='
+'
+# default_route sets via and dev from the first default route ip lists for
+# the address family it is given.
+default_route() {
+	routes=$(ip "$1" route show default)
+	route=${routes%%"$nl"*}
+	via=
+	dev=
+	set -f
+	# shellcheck disable=SC2086 # the route's words
+	set -- $route
+	set +f
+	while [ $# -gt 1 ]; do
+		case $1 in
+		via) via=$2 ;;
+		dev) dev=$2 ;;
+		esac
+		shift
+	done
+}
+
+# load loads the rules, closing the IPv6 gateway it is given, if any.
+load() {
+	gateway6_drop=
+	if [ -n "$1" ]; then
+		gateway6_drop="ip6 daddr $1 drop"
+	fi
+	default_route -4
+	gateway=$via
+	iface=$dev
+	if [ -z "$gateway" ] || [ -z "$iface" ]; then
+		echo "rooket-guard: no IPv4 default route through a gateway, so no rules were loaded" >&2
+		exit 1
+	fi
+
+	# The order matters. Connections already made are answered first, because
+	# passt presents those the host opens as coming from the gateway, which the
+	# drops close. DNS is allowed wherever the resolver is, since the guest's is
+	# the gateway; then the cache. Everything else to the gateway is dropped,
+	# whatever range its address is in: to the guest it is the host's loopback,
+	# where the host's sshd and other clusters' forwards listen. The IPv6
+	# gateway's drop, when there is one, comes after the accepts for the same
+	# reasons as the IPv4 one's. Private, link-local and carrier-grade NAT
+	# addresses are dropped, and the rest, the internet, is left to the policy.
+	rules="
+		ct state established,related accept
+		oifname != \"$iface\" accept
+		meta l4proto { tcp, udp } th dport 53 accept
+		ip daddr $gateway tcp dport 5000 accept
+		ip daddr $gateway drop
+		$gateway6_drop
+		ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } drop
+		ip6 daddr { fc00::/7, fe80::/10 } drop"
+
+	# One transaction: a table from an earlier run is replaced, never added to,
+	# and no part of the rules is ever loaded without the rest.
+	nft -f - <<EOF
+destroy table inet rooket
+table inet rooket {
+	chain output {
+		type filter hook output priority filter; policy accept;$rules
+	}
+	chain forward {
+		type filter hook forward priority filter; policy accept;$rules
+	}
+}
+EOF
+}
+
+# passt maps the IPv6 gateway to the host's loopback too. It is usually
+# link-local, which the range drop closes; a global one is closed only by a
+# rule that names it. Its route comes from a router advertisement, usually a
+# moment after the network is online, which IPv4 alone satisfies. So the rules
+# are loaded at once with whatever is known, before sshd starts, and --follow,
+# in a service of its own, adds the gateway when its route appears.
+if [ "${1:-}" != --follow ]; then
+	default_route -6
+	load "$via"
+	exit 0
+fi
+closed=
+while :; do
+	default_route -6
+	gateway6=$via
+	if [ -n "$gateway6" ] && [ "$gateway6" != "$closed" ]; then
+		load "$gateway6"
+		closed=$gateway6
+	fi
+	sleep 2
+done

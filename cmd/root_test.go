@@ -303,7 +303,7 @@ func TestEveryHookInPlaceOfTheRootsAcceptsTheCommandLine(t *testing.T) {
 		}
 		if !c.SilenceUsage {
 			t.Errorf("rooket %s's PersistentPreRunE leaves the usage listing on for its failures; "+
-				"have it call acceptCommandLine", c.Name())
+				"have it call beginCommand", c.Name())
 		}
 	}
 	walk(rootCmd)

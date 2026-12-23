@@ -1,0 +1,47 @@
+<domain type='kvm'>
+  <name>rooket-rook</name>
+  <uuid>63406d91-59f2-571d-a9c0-6e2872f1596f</uuid>
+  <metadata>
+    <rooket:cluster xmlns:rooket='https://github.com/jhoblitt/rooket'>rook</rooket:cluster>
+  </metadata>
+  <memory unit='MiB'>16384</memory>
+  <vcpu>8</vcpu>
+  <os>
+    <type arch='x86_64'>hvm</type>
+    <boot dev='hd'/>
+    <smbios mode='sysinfo'/>
+  </os>
+  <sysinfo type='smbios'>
+    <oemStrings>
+      <entry>io.systemd.credential:ssh.authorized_keys.root=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHJvb2tldC10ZXN0LWtleS1ub3QtYS1yZWFsLW9uZQ rooket-rook</entry>
+      <entry>io.systemd.credential.binary:systemd.unit-dropin.sshd.service~rooket=W1NlcnZpY2VdCkV4ZWNTdGFydFByZT0tL2Jpbi9zaCAtYyAnZm9yIGkgaW4gMSAyIDM7IGRvIGVjaG87IGVjaG8gcm9va2V0LWhvc3Qta2V5OiAkJChjYXQgL2V0Yy9zc2gvc3NoX2hvc3RfZWQyNTUxOV9rZXkucHViKTsgZG9uZSA+L2Rldi90dHlTMCcK</entry>
+    </oemStrings>
+  </sysinfo>
+  <features><acpi/><apic/></features>
+  <cpu mode='host-passthrough'/>
+  <clock offset='utc'/>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' discard='unmap'/>
+      <source file='/home/user/.local/share/rooket/rook/vm/root.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' discard='unmap'/>
+      <source file='/home/user/.local/share/rooket/rook/vm/data.qcow2'/>
+      <target dev='vdb' bus='virtio'/>
+      <serial>rooketdata</serial>
+    </disk>
+    <interface type='user'>
+      <backend type='passt'/>
+      <model type='virtio'/>
+      <portForward proto='tcp' address='127.0.0.1'><range start='2201' to='22'/></portForward>
+      <portForward proto='tcp' address='127.0.0.1'><range start='26401' to='6443'/></portForward>
+      <portForward proto='tcp' address='127.0.0.1'><range start='5001' to='5001'/></portForward>
+    </interface>
+    <serial type='file'><source path='/home/user/.local/share/rooket/rook/vm/console.log'/><target port='0'/></serial>
+    <console type='file'><source path='/home/user/.local/share/rooket/rook/vm/console.log'/><target type='serial' port='0'/></console>
+    <rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>
+    <memballoon model='virtio' freePageReporting='on'/>
+  </devices>
+</domain>

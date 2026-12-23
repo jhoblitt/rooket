@@ -27,7 +27,8 @@ func registryConfigPath(name string) (string, error) {
 	return filepath.Join(dir, "registry-config.json"), nil
 }
 
-// writeRegistryConfig renders this cluster's registry config, installs it, and
+// writeRegistryConfig renders this cluster's registry config, with commit as
+// registry.GenerateConfig takes it, installs it, and
 // reports whether it differs from what was already there. Whether the
 // container must be recreated to pick the change up is decided from the
 // container itself — see registry.Create — not from what this reports.
@@ -39,7 +40,7 @@ func registryConfigPath(name string) (string, error) {
 // config, and a container created in that window would mount one it cannot
 // parse. Rename leaves the mounted inode untouched and swaps the path in one
 // step.
-func writeRegistryConfig(name string) (string, bool, error) {
+func writeRegistryConfig(name string, commit bool) (string, bool, error) {
 	if _, err := ensureStateDir(name); err != nil {
 		return "", false, err
 	}
@@ -47,7 +48,7 @@ func writeRegistryConfig(name string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	want, err := registry.GenerateConfig()
+	want, err := registry.GenerateConfig(commit)
 	if err != nil {
 		return "", false, err
 	}
@@ -76,7 +77,8 @@ func writeRegistryConfig(name string) (string, bool, error) {
 // wrote a new config" would not, since the second run finds the file already
 // current and has nothing left to act on.
 func setupRegistry(out io.Writer, name string, cfg registry.Config) error {
-	path, changed, err := writeRegistryConfig(name)
+	// Only a registry in a VM listens on an address of its own choosing.
+	path, changed, err := writeRegistryConfig(name, cfg.ListenAddr != "")
 	if err != nil {
 		return err
 	}

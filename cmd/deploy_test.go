@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/jhoblitt/rooket/internal/chartcache"
+	"github.com/jhoblitt/rooket/internal/values"
+	"github.com/jhoblitt/rooket/internal/vm"
 )
 
 func writeChartYAML(t *testing.T, content string) string {
@@ -237,6 +240,26 @@ func TestDeploySetupUsesTheRecordedShape(t *testing.T) {
 	}
 }
 
+// A state directory alone makes a name a kind cluster's, which up --vm refuses
+// to put in a VM.
+func TestDeploySetupLeavesNothingOfANameWithoutACluster(t *testing.T) {
+	isolateDeploySetup(t, "none", clusterShape{Workers: 1, DiskCount: 1, IQNDate: "2003-01"})
+	dir, err := stateDirPath("none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := deploySetup(deployCmd); err == nil || !strings.Contains(err.Error(), `there is no cluster "none"`) {
+		t.Errorf("deploySetup = %v, want it to say there is no such cluster", err)
+	}
+	if dirExists(t, dir) {
+		t.Errorf("deploySetup made %s", dir)
+	}
+	requireFileGone(t, dir+".lock")
+}
+
 func TestDeploySetupRejectsAContradictingWorkersFlag(t *testing.T) {
 	isolateDeploySetup(t, "single", clusterShape{Workers: 1, DiskCount: 1, IQNDate: "2003-01"})
 	parseDeployFlags(t, "--workers=3")
@@ -425,4 +448,401 @@ func TestDeployDiskSizeIsDeprecated(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A VM cluster's OSD devices are its guest's: deploy asks the guest of the
+// running VM, over a connection to the port and with the key and host key
+// recorded for it, and closes the connection once every device is found.
+func TestDeployResolvesDevicesInGuest(t *testing.T) {
+	f := newFakeHypervisor()
+	newVMCluster(t, f, "c1")
+	files := existingVM(t, "c1", recordedVM)
+	f.setDomain("c1", vm.Running, true)
+	guestDevs := map[string]string{
+		"iqn.2003-01.local.rooket:c1-worker0-disk0": "/dev/sdb",
+		"iqn.2003-01.local.rooket:c1-worker1-disk0": "/dev/sdc",
+	}
+	g := &fakeGuest{answer: func(cmd string) fakeGuestReply {
+		if _, iqn, ok := strings.Cut(cmd, " block resolve "); ok {
+			return fakeGuestReply{stdout: guestDevs[strings.Trim(iqn, "'")] + "\n"}
+		}
+		return fakeGuestReply{err: &vm.ExitError{Code: 127}}
+	}}
+	f.guest = g
+	keep(t, &deployIQNDate)
+	deployIQNDate = "2003-01"
+
+	var nodes []values.StorageNode
+	captureStdout(t, func() {
+		resolve, done, err := clusterDeviceResolver(t.Context(), "c1")
+		if err != nil {
+			t.Fatalf("clusterDeviceResolver: %v", err)
+		}
+		nodes, err = clusterStorageNodes("c1", 2, 1, resolve)
+		done()
+		if err != nil {
+			t.Fatalf("clusterStorageNodes: %v", err)
+		}
+	})
+
+	want := []values.StorageNode{
+		{Name: "c1-worker", Devices: []string{"/dev/sdb"}},
+		{Name: "c1-worker2", Devices: []string{"/dev/sdc"}},
+	}
+	if !slices.EqualFunc(nodes, want, func(a, b values.StorageNode) bool {
+		return a.Name == b.Name && slices.Equal(a.Devices, b.Devices)
+	}) {
+		t.Errorf("storage nodes = %+v, want %+v", nodes, want)
+	}
+	requireCalls(t, f, "state c1", "marked c1", "dial")
+	if len(f.dials) != 1 || f.dials[0].addr != "127.0.0.1:2205" ||
+		f.dials[0].keyPath != files.key || f.dials[0].knownHostPath != files.knownHost || f.dials[0].consolePath != files.console {
+		t.Errorf("dialled %+v, want 127.0.0.1:2205 with %s, %s and %s", f.dials, files.key, files.knownHost, files.console)
+	}
+	if n := g.closeCalls(); n != 1 {
+		t.Errorf("closed the guest connection %d times, want once", n)
+	}
+}
+
+// The host always sends the guest its own build, so a guest whose rooket is
+// another, as after the host's rooket was upgraded, has it replaced before
+// deploy asks it anything; one that already has this build is left alone.
+func TestDeployResolvesWithThisBuildInTheGuest(t *testing.T) {
+	sum, err := thisRooketSum()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		guestSum   string
+		wantPushed bool
+	}{
+		{name: "another build in the guest", guestSum: strings.Repeat("0", 64), wantPushed: true},
+		{name: "this build in the guest", guestSum: sum},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHypervisor()
+			newVMCluster(t, f, "c1")
+			existingVM(t, "c1", recordedVM)
+			f.setDomain("c1", vm.Running, true)
+			g := &fakeGuest{answer: func(cmd string) fakeGuestReply {
+				switch {
+				case isGuestSum(cmd):
+					return fakeGuestReply{stdout: tc.guestSum + "  /usr/local/bin/rooket\n"}
+				case strings.Contains(cmd, " block resolve "):
+					return fakeGuestReply{stdout: "/dev/sdb\n"}
+				}
+				return fakeGuestReply{err: &vm.ExitError{Code: 127}}
+			}}
+			f.guest = g
+
+			var err error
+			captureStdout(t, func() {
+				var resolve func(string) (string, error)
+				var done func()
+				if resolve, done, err = clusterDeviceResolver(t.Context(), "c1"); err != nil {
+					return
+				}
+				defer done()
+				_, err = resolve("iqn.2003-01.local.rooket:c1-worker0-disk0")
+			})
+			if err != nil {
+				t.Fatalf("resolving a device: %v", err)
+			}
+			if pushed := slices.ContainsFunc(g.files(), func(p fakeGuestPut) bool { return p.path == guestRooketPath }); pushed != tc.wantPushed {
+				t.Errorf("copied this rooket into the guest = %v, want %v", pushed, tc.wantPushed)
+			}
+			cmds := g.commands()
+			if last := cmds[len(cmds)-1]; !strings.Contains(last, " block resolve ") || len(cmds) != 2 || !isGuestSum(cmds[0]) {
+				t.Errorf("guest ran %q, want its rooket checked, then block resolve", cmds)
+			}
+		})
+	}
+}
+
+// deploy never makes a VM run: that is up's work.
+func TestDeployVMNotRunning(t *testing.T) {
+	for _, state := range []vm.State{vm.ShutOff, vm.Absent, vm.Paused} {
+		t.Run(string(state), func(t *testing.T) {
+			f := newFakeHypervisor()
+			newVMCluster(t, f, "c1")
+			existingVM(t, "c1", recordedVM)
+			if state != vm.Absent {
+				f.setDomain("c1", state, true)
+			}
+
+			var err error
+			captureStdout(t, func() { _, _, err = clusterDeviceResolver(t.Context(), "c1") })
+			if want := `the VM for cluster "c1" is not running (run 'rooket up')`; err == nil || err.Error() != want {
+				t.Fatalf("clusterDeviceResolver = %v, want %q", err, want)
+			}
+			requireNoCalls(t, f, "preflight", "define", "start", "dial")
+		})
+	}
+}
+
+// hostNetworkAsk is one way to ask deploy for host networking, made in the
+// configuration home at cfg, and the value it sets at path in the values of
+// chart.
+type hostNetworkAsk struct {
+	name  string
+	ask   func(t *testing.T, cfg string)
+	chart string
+	path  []string
+	value any
+}
+
+// writeConfigFile writes content to rel under the configuration home cfg.
+func writeConfigFile(t *testing.T, cfg, rel, content string) {
+	t.Helper()
+	p := filepath.Join(cfg, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// hostNetworkAsks are the ways to ask deploy for host networking: the
+// profile, by --with or by the configuration home's sticky list, and the
+// configuration home's values for the cluster chart, with the provider or
+// with the legacy field Rook still honours when no provider is named; and the
+// operator's setting that puts every Ceph pod on its node's network, in the
+// configuration home's values for the operator chart or in a profile's.
+var hostNetworkAsks = []hostNetworkAsk{
+	{
+		name:  "--with host-network",
+		ask:   func(*testing.T, string) { deployWith = []string{"host-network"} },
+		chart: chartCluster, path: []string{"cephClusterSpec", "network", "provider"}, value: "host",
+	},
+	{
+		name:  "profiles: [host-network]",
+		ask:   func(t *testing.T, cfg string) { writeConfigFile(t, cfg, "config.yaml", "profiles: [host-network]\n") },
+		chart: chartCluster, path: []string{"cephClusterSpec", "network", "provider"}, value: "host",
+	},
+	{
+		name: "a values file naming the provider",
+		ask: func(t *testing.T, cfg string) {
+			writeConfigFile(t, cfg, "values/rook-ceph-cluster.yaml", "cephClusterSpec:\n  network:\n    provider: host\n")
+		},
+		chart: chartCluster, path: []string{"cephClusterSpec", "network", "provider"}, value: "host",
+	},
+	{
+		name: "a values file setting hostNetwork",
+		ask: func(t *testing.T, cfg string) {
+			writeConfigFile(t, cfg, "values/rook-ceph-cluster.yaml", "cephClusterSpec:\n  network:\n    hostNetwork: true\n")
+		},
+		chart: chartCluster, path: []string{"cephClusterSpec", "network", "hostNetwork"}, value: true,
+	},
+	{
+		name: "a values file enforcing host networking",
+		ask: func(t *testing.T, cfg string) {
+			writeConfigFile(t, cfg, "values/rook-ceph.yaml", "enforceHostNetwork: true\n")
+		},
+		chart: chartOperator, path: []string{"enforceHostNetwork"}, value: true,
+	},
+	{
+		name: "a profile enforcing host networking",
+		ask: func(t *testing.T, _ string) {
+			dir := filepath.Join(t.TempDir(), "enforced")
+			writeConfigFile(t, dir, "profile.yaml", "description: every Ceph pod on its node's network\n")
+			writeConfigFile(t, dir, "values/rook-ceph.yaml", "enforceHostNetwork: true\n")
+			deployWith = []string{dir}
+		},
+		chart: chartOperator, path: []string{"enforceHostNetwork"}, value: true,
+	},
+}
+
+// valueAt returns the value at path in v, or nil.
+func valueAt(v map[string]any, path []string) any {
+	var cur any = v
+	for _, k := range path {
+		m, _ := cur.(map[string]any)
+		cur = m[k]
+	}
+	return cur
+}
+
+// stubDeployHost readies deploy of cluster name, recorded with one worker and
+// no disks, from a released Rook's stand-in charts, with its configuration
+// home at the directory it returns, on a host whose helm and kubectl log
+// their calls to the file it returns and do nothing else. f is the
+// hypervisor.
+func stubDeployHost(t *testing.T, name string, f *fakeHypervisor) (cfg, log string) {
+	t.Helper()
+	isolateDeploySetup(t, name, clusterShape{Workers: 1, DiskCount: 0, IQNDate: "2003-01"})
+	keep(t, &deployWithOnly)
+	keep(t, &deployWithOnlySet)
+	stubChartPuller(t)
+	useFakeHypervisor(t, f)
+	if err := writeSource(name, clusterSource{RookVersion: "v1.20.7"}); err != nil {
+		t.Fatal(err)
+	}
+	writeKubeconfig(t, name)
+	cfg = t.TempDir()
+	t.Setenv("ROOKET_CONFIG_DIR", cfg)
+	bin := t.TempDir()
+	log = filepath.Join(bin, "calls.log")
+	for _, c := range []string{"helm", "kubectl"} {
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s %%s\\n' %s \"$*\" >> %q\n", c, log)
+		if err := os.WriteFile(filepath.Join(bin, c), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	return cfg, log
+}
+
+// runDeploy runs deploy as up does, with none of its flags set, and returns
+// its error.
+func runDeploy(t *testing.T) error {
+	t.Helper()
+	var err error
+	captureStdout(t, func() { err = deployCmd.RunE(deployCmd, nil) })
+	return err
+}
+
+// A VM cluster's nodes are reached from the host only through the ports its
+// VM forwards, so host networking cannot work there. However it is asked for,
+// deploy refuses it before it installs anything, and asks libvirt nothing.
+// Rook reads the legacy field only when no provider is named, so naming
+// another provider beside it asks for no host networking.
+func TestDeployVMRefusesHostNetwork(t *testing.T) {
+	const want = `cluster "c1" runs in a VM, where the host cannot reach the cluster's nodes, so host networking is not supported`
+	for _, tc := range hostNetworkAsks {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHypervisor()
+			cfg, log := stubDeployHost(t, "c1", f)
+			if err := writeMode("c1", modeVM); err != nil {
+				t.Fatal(err)
+			}
+			tc.ask(t, cfg)
+
+			if err := runDeploy(t); err == nil || err.Error() != want {
+				t.Fatalf("deploy = %v, want %q", err, want)
+			}
+			if got := calls(t, log); got != "" {
+				t.Errorf("a refused deploy ran\n%s", got)
+			}
+			requireCalls(t, f)
+		})
+	}
+
+	t.Run("hostNetwork beside another provider", func(t *testing.T) {
+		f := newFakeHypervisor()
+		cfg, log := stubDeployHost(t, "c1", f)
+		if err := writeMode("c1", modeVM); err != nil {
+			t.Fatal(err)
+		}
+		f.setDomain("c1", vm.Running, true)
+		writeConfigFile(t, cfg, "values/rook-ceph-cluster.yaml",
+			"cephClusterSpec:\n  network:\n    provider: multus\n    hostNetwork: true\n")
+
+		if err := runDeploy(t); err != nil {
+			t.Fatalf("deploy: %v", err)
+		}
+		if got := calls(t, log); !strings.Contains(got, "upgrade --install --create-namespace rook-ceph-cluster ") {
+			t.Errorf("deploy ran\n%s\nwant the cluster chart installed", got)
+		}
+	})
+}
+
+// For a kind cluster, host networking deploys as it always did, however it is
+// asked for: the chart is installed with values that ask for it.
+func TestDeployKindAllowsHostNetwork(t *testing.T) {
+	for _, tc := range hostNetworkAsks {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHypervisor()
+			cfg, log := stubDeployHost(t, "k1", f)
+			t.Setenv("ROOKET_VM", "1")
+			tc.ask(t, cfg)
+
+			if err := runDeploy(t); err != nil {
+				t.Fatalf("deploy: %v", err)
+			}
+			if got := calls(t, log); !strings.Contains(got, "upgrade --install --create-namespace "+tc.chart+" ") {
+				t.Errorf("deploy ran\n%s\nwant the %s chart installed", got, tc.chart)
+			}
+			dir, err := deployValuesDir("k1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, err := values.LoadFile(filepath.Join(dir, tc.chart+".yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := valueAt(v, tc.path); got != tc.value {
+				t.Errorf("the %s chart's %s = %v, want %v", tc.chart, strings.Join(tc.path, "."), got, tc.value)
+			}
+			requireCalls(t, f)
+		})
+	}
+}
+
+// deploy operator installs only the operator chart, so of a VM cluster it
+// refuses the operator's setting that puts every Ceph pod on its node's
+// network, and nothing of the cluster chart's, which it does not install.
+func TestDeployOperatorVMRefusesHostNetwork(t *testing.T) {
+	const want = `cluster "c1" runs in a VM, where the host cannot reach the cluster's nodes, so host networking is not supported`
+	for _, tc := range hostNetworkAsks {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeHypervisor()
+			cfg, log := stubDeployHost(t, "c1", f)
+			if err := writeMode("c1", modeVM); err != nil {
+				t.Fatal(err)
+			}
+			f.setDomain("c1", vm.Running, true)
+			tc.ask(t, cfg)
+
+			var err error
+			captureStdout(t, func() { err = deployOperatorCmd.RunE(deployOperatorCmd, nil) })
+			if tc.chart == chartCluster {
+				requireCalls(t, f, "state c1")
+				if err != nil {
+					t.Fatalf("deploy operator: %v", err)
+				}
+				if got := calls(t, log); !strings.Contains(got, "upgrade --install --create-namespace rook-ceph ") {
+					t.Errorf("deploy operator ran\n%s\nwant the operator chart installed", got)
+				}
+				return
+			}
+			requireCalls(t, f)
+			if err == nil || err.Error() != want {
+				t.Fatalf("deploy operator = %v, want %q", err, want)
+			}
+			if got := calls(t, log); got != "" {
+				t.Errorf("a refused deploy operator ran\n%s", got)
+			}
+		})
+	}
+}
+
+// A kind cluster's devices are the host's, found as they always were, and
+// libvirt is not asked.
+func TestDeployResolvesKindDevicesOnHost(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	f := newFakeHypervisor()
+	useFakeHypervisor(t, f)
+	keep(t, &hostByPathDir)
+	byPath := t.TempDir()
+	hostByPathDir = func() string { return byPath }
+	dev := filepath.Join(t.TempDir(), "sdz")
+	if err := os.WriteFile(dev, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const iqn = "iqn.2003-01.local.rooket:k1-worker0-disk0"
+	if err := os.Symlink(dev, filepath.Join(byPath, iscsiByPathPrefix+iqn+iscsiByPathSuffix)); err != nil {
+		t.Fatal(err)
+	}
+
+	resolve, done, err := clusterDeviceResolver(t.Context(), "k1")
+	if err != nil {
+		t.Fatalf("clusterDeviceResolver: %v", err)
+	}
+	defer done()
+	if got, err := resolve(iqn); err != nil || got != dev {
+		t.Errorf("resolve(%s) = %q, %v; want the host's %s", iqn, got, err, dev)
+	}
+	requireCalls(t, f)
 }

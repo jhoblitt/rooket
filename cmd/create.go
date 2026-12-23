@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -24,6 +25,9 @@ var (
 	createPromCRDsRelease string
 	createNodeImage       string
 	createIPFamily        string
+	createCacheAddr       string
+	createAPIPort         int
+	createRegistryListen  string
 )
 
 var createCmd = &cobra.Command{
@@ -71,9 +75,18 @@ Steps 3, 4, 6, 7, and 8 run concurrently; step 5 follows them because it needs
 the registry and the cache, and must not exec into a node while step 3 does.
 
 Run 'rooket block setup' before 'rooket cluster create' to prepare block devices.
+
+For a cluster that runs in a VM — one recorded as such, or a new one given
+--vm or $ROOKET_VM=1 (see 'rooket up --help') — create makes the VM exist and
+run, the steps above run inside it, and the host gets the cluster's
+kubeconfig, reaching its API server through a port the VM forwards. Its block
+devices are the VM's, which 'rooket block setup' prepares there.
 `,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := checkShapeFlags(cmd, 1); err != nil {
+			return err
+		}
+		if err := checkVMSizeFlags(cmd); err != nil {
 			return err
 		}
 		name, err := useCluster(createName)
@@ -85,6 +98,10 @@ Run 'rooket block setup' before 'rooket cluster create' to prepare block devices
 			return err
 		}
 		defer release()
+		mode, err := stepwiseMode(cmd, name, refuseCreateVMFlags)
+		if err != nil {
+			return err
+		}
 		if err := useRecordedShape(name, cmd.Flags().Changed, reshape,
 			&createWorkers, &createDiskCount, &createISCSIQNDate); err != nil {
 			return err
@@ -95,10 +112,22 @@ Run 'rooket block setup' before 'rooket cluster create' to prepare block devices
 		}
 
 		createName = name
+		if mode == modeVM {
+			return createVM(cmd, name, ipFamily)
+		}
 		return createClusterRun(os.Stdout, name, createRegistryPort,
 			cmd.Flags().Changed("registry-port"), createWorkers, createDiskCount,
-			createISCSIQNDate, createPromCRDsVersion, createPromCRDsRelease, createNodeImage, ipFamily)
+			createISCSIQNDate, createPromCRDsVersion, createPromCRDsRelease, createNodeImage, ipFamily,
+			createOpts{CacheAddr: createCacheAddr, APIServerPort: createAPIPort, RegistryListen: createRegistryListen})
 	},
+}
+
+// createOpts are the parts of cluster creation that differ when rooket runs inside a guest.
+// The zero value is a cluster created on the host.
+type createOpts struct {
+	CacheAddr      string // host:port of a cache to use; when set, no cache is started here
+	APIServerPort  int    // passed to cluster.Config.APIServerPort
+	RegistryListen string // passed to registry.Config.ListenAddr
 }
 
 // createClusterRun is the cluster-create core, writing every rooket-emitted
@@ -106,8 +135,14 @@ Run 'rooket block setup' before 'rooket cluster create' to prepare block devices
 // (useCluster's Setenv stays in the cobra wrapper) so a caller can run it
 // concurrently with other phases.
 func createClusterRun(out io.Writer, name string, requestedPort int, portExplicit bool,
-	workers, diskCount int, iqnDate, promVersion, promRelease, nodeImage string, ipFamily cluster.IPFamily) error {
+	workers, diskCount int, iqnDate, promVersion, promRelease, nodeImage string,
+	ipFamily cluster.IPFamily, opts createOpts) error {
 	regName := registry.ContainerName(name)
+	if opts.RegistryListen != "" {
+		if err := adoptRegistryPort(out, name, regName, requestedPort); err != nil {
+			return err
+		}
+	}
 	port, err := reserveRegistryPort(out, name, regName, requestedPort, portExplicit)
 	if err != nil {
 		return err
@@ -139,11 +174,12 @@ func createClusterRun(out io.Writer, name string, requestedPort int, portExplici
 	// This also creates the "kind" network used by the registry.
 	run.Fprintf(out, "==> kind cluster\n")
 	clusterCfg := cluster.Config{
-		Name:        name,
-		Workers:     workers,
-		IPFamily:    ipFamily,
-		NodeImage:   nodeImage,
-		WorkerDisks: workerDisks,
+		Name:          name,
+		Workers:       workers,
+		IPFamily:      ipFamily,
+		NodeImage:     nodeImage,
+		WorkerDisks:   workerDisks,
+		APIServerPort: opts.APIServerPort,
 	}
 	// PrepareNodes keys its per-node device allowlist by node name; the same map
 	// tells a resume whether the existing node containers are still bound to
@@ -196,10 +232,11 @@ func createClusterRun(out io.Writer, name string, requestedPort int, portExplici
 	// Created after the cluster so the "kind" network exists; --network=kind
 	// makes the container reachable by name from cluster nodes.
 	regCfg := registry.Config{
-		Engine:   containerEngine,
-		Name:     regName,
-		HostPort: port,
-		Network:  "kind",
+		Engine:     containerEngine,
+		Name:       regName,
+		HostPort:   port,
+		ListenAddr: opts.RegistryListen,
+		Network:    "kind",
 	}
 	run.Fprintf(out, "==> preparing nodes, registry, cache, ConfigMap, and prometheus CRDs (concurrent)\n")
 	if err := runConcurrent(out,
@@ -232,6 +269,9 @@ func createClusterRun(out io.Writer, name string, requestedPort int, portExplici
 			return nil
 		},
 		func(w io.Writer) error { // Step 8: shared OCI pull-through cache
+			if opts.CacheAddr != "" {
+				return nil
+			}
 			run.Fprintf(w, "==> starting the shared OCI pull-through cache\n")
 			if err := setupCache(w); err != nil {
 				cacheReady, cacheErr = false, err
@@ -252,9 +292,13 @@ func createClusterRun(out io.Writer, name string, requestedPort int, portExplici
 	if !cacheReady {
 		cacheUpstreams = nil
 	}
+	cacheAddr, cacheLine := cache.InClusterAddr(), cacheSummary(cacheReady, cacheErr)
+	if opts.CacheAddr != "" {
+		cacheAddr, cacheLine = opts.CacheAddr, opts.CacheAddr
+	}
 	run.Fprintf(out, "==> configuring containerd mirrors on cluster nodes\n")
 	if err := cluster.ConfigureContainerd(out, containerEngine, name, regName, port,
-		cache.InClusterAddr(), cacheUpstreams); err != nil {
+		cacheAddr, cacheUpstreams); err != nil {
 		return fmt.Errorf("configure containerd mirrors on nodes: %w", err)
 	}
 
@@ -266,8 +310,34 @@ Cluster %q is ready.
   push images with:  %s push localhost:%d/<image>
 `+cacheSummaryLabel+`%s
 
-`, name, port, containerEngine.String(), port, cacheSummary(cacheReady, cacheErr))
+`, name, port, containerEngine.String(), port, cacheLine)
 	return nil
+}
+
+// adoptRegistryPort makes port, which rooket on the host chose, the registry
+// port of a cluster in this guest. The host moves a cluster to another port
+// when something there has taken the recorded one while the VM was off, and
+// the VM then forwards only the new one, so the port recorded here gives way
+// instead of refusing the host's. The registry container is published on the
+// old port for good, so it goes; its images are pushed again by the next
+// 'rooket build push'.
+func adoptRegistryPort(out io.Writer, name, regName string, port int) error {
+	old := readRegistryPort(name)
+	if old == 0 || old == port {
+		return nil
+	}
+	run.Fprintf(out, "the host moved the registry from port %d to %d; recreating it "+
+		"(re-push with 'rooket build push'; re-load any 'rooket load'ed images)\n", old, port)
+	exists, err := registry.Lookup(out, containerEngine, regName)
+	if err != nil {
+		return fmt.Errorf("look for registry %q: %w", regName, err)
+	}
+	if exists {
+		if err := registry.Delete(out, containerEngine, regName); err != nil {
+			return fmt.Errorf("remove registry %q: %w", regName, err)
+		}
+	}
+	return writeRegistryPort(name, port)
 }
 
 // reserveRegistryPort settles this cluster's registry host port and records it,
@@ -404,19 +474,56 @@ func resumeCluster(out io.Writer, name string, workers int, ipFamily cluster.IPF
 		}
 	}
 
-	if cluster.AllRunning(states) {
+	if cluster.AllRunning(states) && !resumeUnfinished(name) {
 		run.Fprintf(out, "cluster %q already exists and is running, skipping creation\n", name)
 		// Running node containers say nothing about the control plane inside
 		// them, and the steps after this one all talk to the apiserver.
 		return true, cluster.WaitAPIServer(out, name)
 	}
 
-	run.Fprintf(out, "cluster %q exists but is stopped\n", name)
+	if cluster.AllRunning(states) {
+		run.Fprintf(out, "cluster %q is running, but its last resume did not finish\n", name)
+	} else {
+		run.Fprintf(out, "cluster %q exists but is stopped\n", name)
+	}
 	run.Fprintf(out, "==> resuming the stopped cluster\n")
+	marker, err := resumeMarker(name)
+	if err != nil {
+		return false, err
+	}
+	if _, err := ensureStateDir(name); err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		return false, fmt.Errorf("record that cluster %q is being resumed: %w", name, err)
+	}
 	if err := cluster.Start(out, containerEngine, name, nodes); err != nil {
 		return false, fmt.Errorf("resume the stopped cluster %q: %w; %s", name, err, deleteHint(name))
 	}
+	if err := os.Remove(marker); err != nil {
+		return false, fmt.Errorf("record that cluster %q was resumed: %w", name, err)
+	}
 	return true, nil
+}
+
+// resumeMarker is the file that is in a cluster's state directory from the
+// start of a resume until it succeeds. The node containers of a resume cut
+// short run, and look like those of a cluster that is whole.
+func resumeMarker(name string) (string, error) {
+	dir, err := stateDirPath(name)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "resuming"), nil
+}
+
+func resumeUnfinished(name string) bool {
+	marker, err := resumeMarker(name)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(marker)
+	return err == nil
 }
 
 // nodeStates renders the per-node engine states for an error that refuses to
@@ -455,4 +562,13 @@ func init() {
 	createCmd.Flags().StringVar(&createPromCRDsRelease, "prometheus-operator-crds-release", cluster.DefaultPromCRDsRelease, "helm release name for prometheus-operator-crds")
 	createCmd.Flags().StringVar(&createNodeImage, "node-image", defaultNodeImage, "kindest/node image for 'kind create cluster --image' (pin tag@digest for a reproducible Kubernetes version)")
 	createCmd.Flags().StringVar(&createIPFamily, "ip-family", string(cluster.IPv4), ipFamilyRecordedUsage)
+
+	// Set only by a rooket on the host driving the one inside a guest VM.
+	createCmd.Flags().StringVar(&createCacheAddr, "cache-addr", "", "host:port of an image cache for the nodes to use; no shared cache is started")
+	createCmd.Flags().IntVar(&createAPIPort, "api-port", 0, "host port the API server listens on, on every address")
+	createCmd.Flags().StringVar(&createRegistryListen, "registry-listen", "", "host address the local registry is published on (default 127.0.0.1)")
+	for _, f := range []string{"cache-addr", "api-port", "registry-listen"} {
+		_ = createCmd.Flags().MarkHidden(f)
+	}
+	addVMFlags(createCmd)
 }

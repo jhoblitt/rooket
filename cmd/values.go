@@ -191,11 +191,11 @@ func init() {
 	valuesCmd.AddCommand(valuesShowCmd)
 
 	// Cobra runs this instead of the root's PersistentPreRunE under `values`,
-	// so it accepts the command line itself. cmd.Flags() on a subcommand
-	// includes inherited persistent flags, so this sees --with-only wherever it
-	// was given under `values`.
+	// so it begins the command itself. cmd.Flags() on a subcommand includes
+	// inherited persistent flags, so this sees --with-only wherever it was
+	// given under `values`.
 	valuesCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
-		if err := acceptCommandLine(cmd); err != nil {
+		if err := beginCommand(cmd); err != nil {
 			return err
 		}
 		deployWithOnlySet = cmd.Flags().Changed("with-only")

@@ -41,19 +41,30 @@ var _ = Describe("rooket up/down", Ordered, func() {
 		Eventually(runningOSDs, 10*time.Minute, 15*time.Second).Should(Equal(numWorkers()))
 		Expect(osdNodes()).To(HaveLen(numWorkers()), "OSDs not spread one-per-node")
 
-		By("attaching no loop devices")
-		loops, err := attachedLoops(sysBlock)
-		Expect(err).NotTo(HaveOccurred(), "list the host's loop devices")
-		Expect(loopsSince(loopsBefore, loops)).To(BeEmpty(),
-			"loop devices attached on the host since the suite started")
+		if vmMode {
+			By("not probing the host's loop devices or the nodes' /dev: a VM cluster's nodes and disks are in its VM")
+			By("holding the cluster's iSCSI sessions in the guest, and none on the host")
+			sessions, err := guestISCSITargets()
+			Expect(err).NotTo(HaveOccurred(), "list the guest's iSCSI sessions")
+			Expect(sessions).To(HaveLen(numWorkers()), "the guest's iSCSI sessions of the cluster, one disk per worker")
+			links, err := hostISCSILinks()
+			Expect(err).NotTo(HaveOccurred(), "look for the cluster's iSCSI disks on the host")
+			Expect(links).To(BeEmpty(), "the host is logged in to iSCSI disks of the cluster in the VM")
+		} else {
+			By("attaching no loop devices")
+			loops, err := attachedLoops(sysBlock)
+			Expect(err).NotTo(HaveOccurred(), "list the host's loop devices")
+			Expect(loopsSince(loopsBefore, loops)).To(BeEmpty(),
+				"loop devices attached on the host since the suite started")
 
-		By("masking the host's real devices from every node (allowlist prune)")
-		nodes, err := kindNodeNames()
-		Expect(err).NotTo(HaveOccurred(), "list the kind nodes")
-		Expect(nodes).To(HaveLen(numWorkers()+1), "expected control-plane + workers")
-		for _, node := range nodes {
-			Expect(hostSensitiveDevsOnNode(node)).To(BeEmpty(),
-				"sensitive host devices still reachable from %s", node)
+			By("masking the host's real devices from every node (allowlist prune)")
+			nodes, err := kindNodeNames()
+			Expect(err).NotTo(HaveOccurred(), "list the kind nodes")
+			Expect(nodes).To(HaveLen(numWorkers()+1), "expected control-plane + workers")
+			for _, node := range nodes {
+				Expect(hostSensitiveDevsOnNode(node)).To(BeEmpty(),
+					"sensitive host devices still reachable from %s", node)
+			}
 		}
 
 		waitClusterSettled()
@@ -169,7 +180,12 @@ spec:
 		Expect(err).NotTo(HaveOccurred(), "rooket list:\n%s", out)
 		row := listRow(out, clusterName)
 		Expect(row).NotTo(BeEmpty(), "no row for %q in list output:\n%s", clusterName, out)
-		Expect(row).To(ContainSubstring(eng), "cluster not live under %s:\n%s", eng, row)
+		if vmMode {
+			By("finding it live as vm, not under the host's engine: its kind cluster is in its VM")
+			Expect(listLive(row)).To(Equal("vm"), "cluster not live in its VM:\n%s", row)
+		} else {
+			Expect(row).To(ContainSubstring(eng), "cluster not live under %s:\n%s", eng, row)
+		}
 		Expect(row).To(ContainSubstring(recordedPort), "registry port missing:\n%s", row)
 		Expect(row).To(ContainSubstring(stateDir), "state dir missing:\n%s", row)
 
@@ -186,6 +202,15 @@ spec:
 	})
 
 	It("prunes orphaned state dirs but spares the live cluster", func() {
+		// prune --force acts on the whole host, not only on the suite's
+		// fixtures. Only CI's disposable hosts have run it, and none of them
+		// with ROOKET_VM, where it would also remove the VMs and guest images
+		// of a workstation's other VM clusters.
+		if vmMode && !truthy(os.Getenv("ROOKET_E2E_DISPOSABLE_HOST")) {
+			Skip("under ROOKET_VM this spec runs 'rooket prune --force', which removes every orphaned cluster on the host, " +
+				"kind and VM alike, with its disks, every VM rooket made for a cluster with no state directory, and every " +
+				"VM guest image no cluster uses; set ROOKET_E2E_DISPOSABLE_HOST=1 to run it on a host where all of that may go")
+		}
 		orphan := filepath.Join(filepath.Dir(stateDir), "rooket-e2e-orphan")
 		Expect(os.MkdirAll(orphan, 0o755)).To(Succeed())
 		Expect(os.WriteFile(filepath.Join(orphan, "registry-port"), []byte("5999\n"), 0o644)).To(Succeed())
@@ -318,24 +343,37 @@ spec:
 		out, err := rooketRun(10*time.Minute, args...)
 		Expect(err).NotTo(HaveOccurred(), "rooket down failed:\n%s", tail(out, 40))
 
-		By("removing the kind cluster")
-		clusters, err := kindClusters()
-		Expect(err).NotTo(HaveOccurred(), "list the kind clusters")
-		Expect(clusters).NotTo(ContainElement(clusterName))
+		if vmMode {
+			By("shutting the VM off; the kind cluster and OSD disks are in it, so the host has neither to probe")
+			state, err := domainState()
+			Expect(err).NotTo(HaveOccurred(), "read the VM's state")
+			Expect(state).To(Equal("shut off"), "the VM's state after down")
+			By("not checking the OSD disks: a VM cluster's disks are zapped at its next bring-up, " +
+				"which the 'rooket VM mode' container checks")
+		} else {
+			By("removing the kind cluster")
+			clusters, err := kindClusters()
+			Expect(err).NotTo(HaveOccurred(), "list the kind clusters")
+			Expect(clusters).NotTo(ContainElement(clusterName))
 
-		By("leaving the OSD disks clean")
-		disks, dirty, err := osdDiskSignatures()
-		Expect(err).NotTo(HaveOccurred(), "probe the OSD disks")
-		Expect(disks).To(HaveLen(numWorkers()),
-			"a plain down keeps each worker's iSCSI OSD disk attached")
-		Expect(dirty).To(BeEmpty(), "OSD disks still carry a signature after down")
+			By("leaving the OSD disks clean")
+			disks, dirty, err := osdDiskSignatures()
+			Expect(err).NotTo(HaveOccurred(), "probe the OSD disks")
+			Expect(disks).To(HaveLen(numWorkers()),
+				"a plain down keeps each worker's iSCSI OSD disk attached")
+			Expect(dirty).To(BeEmpty(), "OSD disks still carry a signature after down")
+		}
 
 		By("showing the cluster as not live in 'rooket list'")
 		out, err = rooketRun(time.Minute, "list")
 		Expect(err).NotTo(HaveOccurred(), "rooket list:\n%s", out)
 		row := listRow(out, clusterName)
 		Expect(row).NotTo(BeEmpty(), "state-only cluster missing from list:\n%s", out)
-		Expect(row).NotTo(ContainSubstring(eng), "cluster still live after down:\n%s", row)
+		if vmMode {
+			Expect(listLive(row)).To(Equal("-"), "cluster still live after down:\n%s", row)
+		} else {
+			Expect(row).NotTo(ContainSubstring(eng), "cluster still live after down:\n%s", row)
+		}
 
 		By("'rooket k' reporting the cluster is down instead of chasing a stale kubeconfig")
 		out, err = rooketRunEnv(time.Minute, []string{"ROOKET_NAME=" + clusterName},

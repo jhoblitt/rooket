@@ -72,6 +72,9 @@ type kindNetworking struct {
 	// defaults.
 	PodSubnet     string
 	ServiceSubnet string
+	// APIServerPort, when positive, publishes the API server on 0.0.0.0 at
+	// that port instead of kind's loopback and random port.
+	APIServerPort int
 }
 
 // networking returns the kind config's networking block for the family, nil
@@ -117,6 +120,10 @@ type Config struct {
 	// device file is usable inside the node under either engine (podman's crun
 	// also adds such devices to the cgroup device allowlist automatically).
 	WorkerDisks map[int][]Disk
+	// APIServerPort, when positive, publishes the API server on every address
+	// of the host at this port, with 127.0.0.1 and localhost among the
+	// serving certificate's names. Zero keeps kind's loopback and random port.
+	APIServerPort int
 }
 
 // kindConfigTmpl is the kind cluster configuration template.
@@ -126,14 +133,34 @@ containerdConfigPatches:
 - |-
   [plugins."io.containerd.grpc.v1.cri".registry]
     config_path = "/etc/containerd/certs.d"
+{{- with .Networking}}{{if .APIServerPort}}
+  [plugins."io.containerd.grpc.v1.cri"]
+    image_pull_with_sync_fs = true
+{{- end}}{{end}}
 {{- with .Networking}}
 networking:
+  {{- if .IPFamily}}
   ipFamily: {{.IPFamily}}
+  {{- end}}
   {{- if .PodSubnet}}
   podSubnet: "{{.PodSubnet}}"
   serviceSubnet: "{{.ServiceSubnet}}"
   {{- end}}
+  {{- if .APIServerPort}}
+  apiServerAddress: "0.0.0.0"
+  apiServerPort: {{.APIServerPort}}
+  {{- end}}
 {{- end}}
+{{- if .Networking}}{{if .Networking.APIServerPort}}
+kubeadmConfigPatches:
+- |
+  kind: ClusterConfiguration
+  apiServer:
+    certSANs:
+    - "127.0.0.1"
+    - "localhost"
+    - "0.0.0.0"
+{{- end}}{{end}}
 nodes:
 - role: control-plane
 {{- range $i, $w := .Workers}}
@@ -177,6 +204,12 @@ func GenerateConfig(cfg Config) ([]byte, error) {
 	networking, err := cfg.IPFamily.networking()
 	if err != nil {
 		return nil, err
+	}
+	if cfg.APIServerPort > 0 {
+		if networking == nil {
+			networking = &kindNetworking{}
+		}
+		networking.APIServerPort = cfg.APIServerPort
 	}
 	data := kindConfigData{Workers: workers, Networking: networking}
 
@@ -893,9 +926,8 @@ func InstallPrometheusOperatorCRDs(w io.Writer, clusterName, releaseName, versio
 	// Pin the release namespace: rooket later switches the kube-context's default
 	// namespace to rook-ceph, so an unpinned install lands in a different namespace
 	// on re-run and collides with the CRDs' helm ownership annotations.
-	return run.CmdWithEnvTo(w, extraEnv,
-		"helm",
-		"--kube-context", "kind-"+clusterName,
+	args := []string{
+		"--kube-context", "kind-" + clusterName,
 		"-n", "rook-ceph",
 		"upgrade", "--install",
 		releaseName,
@@ -903,8 +935,23 @@ func InstallPrometheusOperatorCRDs(w io.Writer, clusterName, releaseName, versio
 		"--repo", "https://prometheus-community.github.io/helm-charts",
 		"--version", version,
 		"--create-namespace",
-	)
+	}
+	// helm downloads the chart each time and does not retry: one lost
+	// connection would fail the creation of the whole cluster.
+	const attempts = 3
+	for attempt := 1; ; attempt++ {
+		err := run.CmdWithEnvTo(w, extraEnv, "helm", args...)
+		if err == nil || attempt == attempts {
+			return err
+		}
+		run.Fprintf(w, "installing %s failed (attempt %d/%d): %v; retrying\n", promCRDsChart, attempt, attempts, err)
+		time.Sleep(chartRetryPause)
+	}
 }
+
+// chartRetryPause is how long InstallPrometheusOperatorCRDs waits before it
+// tries again. A var so tests need not wait.
+var chartRetryPause = 5 * time.Second
 
 // promCRDsCurrent reports whether the prometheus-operator-crds release is
 // already deployed at the requested chart version AND every CRD in its

@@ -2,8 +2,10 @@ package cmd
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"github.com/jhoblitt/rooket/internal/engine"
 	"github.com/jhoblitt/rooket/internal/lio"
 	"github.com/jhoblitt/rooket/internal/run"
+	"github.com/jhoblitt/rooket/internal/vm"
 	"github.com/spf13/cobra"
 )
 
@@ -56,6 +59,15 @@ target is already gone. That view also backstops an orphan whose state
 directory has lost its worker*-disk*.img files, or was built with a
 different --iqn-date than this run's: its targets are torn down from
 whichever source names them.
+
+A cluster that runs in a VM is judged the same way, but is live while its VM
+exists and is anything but shut off, and while it is shut off but the cluster
+was never taken down, as after a host reboot: an orphan's VM is removed, with
+its disks, before its state directory.
+prune also removes the VMs rooket made for clusters that have no state
+directory any more, and, from the VM image cache, every guest image no
+cluster uses, keeping the one this rooket would use. A VM rooket did not
+create is never touched, whatever its name.
 
 This assumes rooket is the only user on this host driving iSCSI targets: the
 kernel's target configuration is host-global, not per-user, so on a host
@@ -103,16 +115,21 @@ regardless, so this does not add a new restriction there.
 			return fmt.Errorf("scan %s: %w", byPathDir, err)
 		}
 
-		orphans, parked, disks := prunePlan(root, stateNames, live, hasState, strandedFound, pruneInclParked)
+		kindNames, vmNames := sweepModes(stateNames)
+		orphans, parked, disks := prunePlan(root, kindNames, live, hasState, strandedFound, pruneInclParked)
 		stranded := strandableClusters(strandedFound, live, hasState)
+		vp := planVMPrune(root, vmNames, stateNames, hasState, pruneInclParked)
 
-		for _, p := range parked {
+		for _, p := range slices.Concat(parked, vp.parked) {
 			run.Printf("keeping %s: %s, so it is parked by 'rooket down', not abandoned "+
 				"(remove it with 'rooket down --delete-disks', or sweep it here with --include-parked)\n",
 				filepath.Join(root, p), parkedBecause(filepath.Join(root, p)))
 		}
+		for _, note := range vp.notes {
+			run.Printf("%s\n", note)
+		}
 
-		if len(orphans) == 0 && len(stranded) == 0 {
+		if len(orphans) == 0 && len(stranded) == 0 && vp.empty() {
 			run.Printf("nothing to prune\n")
 			return nil
 		}
@@ -153,13 +170,19 @@ regardless, so this does not add a new restriction there.
 		if nDisks > 0 {
 			run.Printf("The iSCSI targets listed above will be removed too, in one privileged run.\n")
 		}
+		vp.print(root)
 
 		if pruneDryRun {
 			return nil
 		}
 		if !pruneForce {
-			run.Printf("Remove %d state director(y/ies) and %d iSCSI target(s)? [y/N] ",
-				len(orphans), nDisks)
+			if vp.empty() {
+				run.Printf("Remove %d state director(y/ies) and %d iSCSI target(s)? [y/N] ",
+					len(orphans), nDisks)
+			} else {
+				run.Printf("Remove %d state director(y/ies), %d iSCSI target(s), %d VM(s) and %d VM image(s)? [y/N] ",
+					len(orphans)+len(vp.orphans), nDisks, vp.vms(), len(vp.images))
+			}
 			line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 			if strings.TrimSpace(strings.ToLower(line)) != "y" {
 				run.Printf("aborted\n")
@@ -167,23 +190,291 @@ regardless, so this does not add a new restriction there.
 			}
 		}
 
-		isOrphan := map[string]bool{}
-		for _, o := range orphans {
-			isOrphan[o] = true
+		if len(orphans) > 0 || len(stranded) > 0 {
+			isOrphan := map[string]bool{}
+			for _, o := range orphans {
+				isOrphan[o] = true
+			}
+			recheck := func(planned []string) (map[string]string, error) {
+				return pruneRecheck(root, isOrphan, pruneInclParked, planned)
+			}
+			if err := pruneExecute(root, orphans, disks, recheck, teardownISCSI, os.RemoveAll, os.Stdout); err != nil {
+				return err
+			}
 		}
-		recheck := func(planned []string) (map[string]string, error) {
-			return pruneRecheck(root, isOrphan, pruneInclParked, planned)
-		}
-		return pruneExecute(root, orphans, disks, recheck, teardownISCSI, os.RemoveAll, os.Stdout)
+		return vp.execute(root, pruneInclParked, os.Stdout)
 	},
+}
+
+// vmPrune is prune's plan for VMs.
+type vmPrune struct {
+	orphans []string        // VM clusters to remove, each with its VM first
+	withVM  map[string]bool // the orphans that have, or had, a domain
+	parked  []string        // VM clusters kept because their owners exist
+	// leftovers are domains the record holds for clusters with no state dir.
+	leftovers []string
+	probes    map[string]domainProbe // what libvirt said of each domain prune asked about
+	images    []string               // the images in the VM image cache no cluster uses
+	notes     []string               // what prune leaves alone, and why
+}
+
+// planVMPrune decides which of the VM clusters vmNames prune removes, which
+// leftover domains, and which images, and notes why it leaves alone any it
+// cannot judge. stateNames are every cluster with a state dir.
+//
+// A VM cluster is judged as a kind cluster is, except that it is live by
+// vmLiveForPrune, which libvirt is asked unless the cluster never had a VM
+// (see neverHadVM). A domain rooket did not create, or one libvirt cannot
+// answer for, keeps its cluster whole.
+func planVMPrune(root string, vmNames, stateNames []string, hasState map[string]bool, includeParked bool) vmPrune {
+	p := vmPrune{withVM: map[string]bool{}}
+	recorded, err := recordedDomains()
+	if err != nil {
+		for _, n := range vmNames {
+			p.notes = append(p.notes, fmt.Sprintf("keeping %s: %v", filepath.Join(root, n), err))
+		}
+		return p
+	}
+	var ask []string
+	for _, n := range recorded {
+		if !hasState[n] {
+			ask = append(ask, n)
+		}
+	}
+	hadVM, unknown := map[string]bool{}, map[string]bool{}
+	for _, n := range vmNames {
+		never, err := neverHadVM(recorded, n, filepath.Join(root, n))
+		switch {
+		case err != nil:
+			p.notes = append(p.notes, fmt.Sprintf("keeping %s: %v", filepath.Join(root, n), err))
+			unknown[n] = true
+		case !never:
+			hadVM[n] = true
+			ask = append(ask, n)
+		}
+	}
+	p.probes = probeDomains(os.Stderr, ask)
+
+	for _, n := range vmNames {
+		if unknown[n] {
+			continue
+		}
+		dir := filepath.Join(root, n)
+		if hadVM[n] {
+			switch pr := p.probes[n]; {
+			case pr.err != nil:
+				p.notes = append(p.notes, fmt.Sprintf("keeping %s: could not ask libvirt about its VM (%v)", dir, pr.err))
+				continue
+			case pr.foreign():
+				p.notes = append(p.notes, fmt.Sprintf("keeping %s: the libvirt domain %s was not created by rooket, so rooket leaves it alone", dir, vm.DomainName(n)))
+				continue
+			case vmLiveForPrune(n, pr.state) != "":
+				if pr.state == vm.ShutOff {
+					if _, ok, err := loadVMRecord(n); err != nil || !ok {
+						p.notes = append(p.notes, fmt.Sprintf("keeping %s: its VM is shut off, and its VM record, which says whether the cluster was taken down, is lost or cannot be read; "+
+							"'rooket down --delete-disks --name %s' removes it", dir, n))
+					}
+				}
+				continue
+			}
+		}
+		if !includeParked && !ownerGone(dir) {
+			p.parked = append(p.parked, n)
+			continue
+		}
+		p.orphans = append(p.orphans, n)
+		if hadVM[n] {
+			p.withVM[n] = true
+		}
+	}
+	for _, n := range recorded {
+		if hasState[n] {
+			continue
+		}
+		switch pr := p.probes[n]; {
+		case pr.err != nil:
+			p.notes = append(p.notes, fmt.Sprintf("leaving %s alone: could not ask libvirt about it (%v)", vm.DomainName(n), pr.err))
+		case pr.foreign():
+			p.notes = append(p.notes, fmt.Sprintf("leaving %s alone: it was not created by rooket, so it stays in the record of rooket's VMs", vm.DomainName(n)))
+		default:
+			p.leftovers = append(p.leftovers, n)
+		}
+	}
+
+	// A host that has never recorded a domain has never built an image either.
+	if _, err := os.Stat(filepath.Join(root, domainsFile)); errors.Is(err, fs.ErrNotExist) {
+		return p
+	}
+	removing := map[string]bool{}
+	for _, n := range p.orphans {
+		removing[n] = true
+	}
+	if p.images, err = unusedImages(stateNames, removing); err != nil {
+		p.notes = append(p.notes, fmt.Sprintf("not removing any VM image: %v", err))
+	}
+	return p
+}
+
+func (p vmPrune) empty() bool {
+	return len(p.orphans) == 0 && len(p.leftovers) == 0 && len(p.images) == 0
+}
+
+// vms counts the domains the plan removes.
+func (p vmPrune) vms() int {
+	return len(p.withVM) + len(p.leftovers)
+}
+
+// print shows the plan.
+func (p vmPrune) print(root string) {
+	if len(p.orphans) > 0 {
+		run.Printf("Orphaned VM cluster state directories, each removed with the cluster's VM:\n")
+		for _, o := range p.orphans {
+			run.Printf("  %s\n", filepath.Join(root, o))
+		}
+	}
+	if len(p.leftovers) > 0 {
+		run.Printf("Leftover VMs, whose clusters have no state directory:\n")
+		for _, n := range p.leftovers {
+			state := string(p.probes[n].state)
+			if p.probes[n].state == vm.Absent {
+				state = "gone; only its entry in the record of rooket's VMs is left"
+			}
+			run.Printf("  %s (%s)\n", vm.DomainName(n), state)
+		}
+	}
+	if len(p.images) > 0 {
+		run.Printf("VM images no cluster uses:\n")
+		for _, img := range p.images {
+			run.Printf("  %s\n", img)
+		}
+	}
+}
+
+// execute carries out the plan: the orphaned VM clusters, then, holding the
+// image cache's lock, the leftovers and the images.
+func (p vmPrune) execute(root string, includeParked bool, out io.Writer) error {
+	if len(p.orphans) > 0 {
+		pruneVMOrphans(root, p.orphans, includeParked, out)
+	}
+	if len(p.leftovers) == 0 && len(p.images) == 0 {
+		return nil
+	}
+	cacheDir, err := vm.CacheDir()
+	if err != nil {
+		return err
+	}
+	release, err := vm.LockCache(out, cacheDir)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if len(p.leftovers) > 0 {
+		removeLeftoversLocked(out, root, p.leftovers)
+	}
+	if len(p.images) > 0 {
+		removeUnusedImages(out, p.images)
+	}
+	return nil
+}
+
+// pruneVMOrphans removes each orphaned VM cluster in names: its VM, with
+// vmRemove, then its state dir, which holds the VM's disks. As with any
+// orphan, it holds the cluster's lock throughout and asks again under it what
+// the scan asked; one that no longer passes is let go and left whole.
+func pruneVMOrphans(root string, names []string, includeParked bool, out io.Writer) {
+	locks, skipped := lockSweep(out, root, names)
+	defer locks.releaseAll()
+	var tornDown []string
+	for _, n := range names {
+		if skipped[n] {
+			continue
+		}
+		hasVM, why := recheckVMOrphan(root, n, includeParked)
+		if why != "" {
+			fmt.Fprintf(out, "skipping cluster %q: %s\n", n, why)
+			locks.release(n)
+			continue
+		}
+		tornDown = append(tornDown, n)
+		dir := filepath.Join(root, n)
+		if hasVM {
+			if err := vmRemove(out, n); err != nil {
+				fmt.Fprintf(out, "warning: keeping %s: %v\n", dir, err)
+				continue
+			}
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			fmt.Fprintf(out, "warning: remove %s: %v\n", dir, err)
+		} else {
+			fmt.Fprintf(out, "removed %s\n", dir)
+		}
+	}
+	removeStatelessLockFiles(root, tornDown)
+}
+
+// vmLiveForPrune returns why prune counts VM cluster name, whose own domain is
+// in state, as live, or "" when it is not. Only a domain that is gone, or one
+// shut off with the cluster recorded as taken down, is not: a host reboot
+// stops every VM without rooket being asked, and a kind cluster whose nodes
+// merely exited is live too. A record that cannot be read keeps the cluster.
+func vmLiveForPrune(name string, state vm.State) string {
+	switch state {
+	case vm.Absent:
+		return ""
+	case vm.ShutOff:
+		r, _, err := loadVMRecord(name)
+		switch {
+		case err != nil:
+			return fmt.Sprintf("its VM is shut off, and whether the cluster was taken down is unknown: %v", err)
+		case !r.Down:
+			return "its VM is shut off, but the cluster was not taken down"
+		}
+		return ""
+	default:
+		return fmt.Sprintf("its VM is %s now", state)
+	}
+}
+
+// recheckVMOrphan asks again of VM cluster name, whose lock prune holds,
+// whether it is still an orphan, and returns why not, or whether it has a VM
+// to remove.
+func recheckVMOrphan(root, name string, includeParked bool) (hasVM bool, why string) {
+	dir := filepath.Join(root, name)
+	if !isVM(name) {
+		return false, "it is no longer recorded as a VM cluster"
+	}
+	if !includeParked && !ownerGone(dir) {
+		return false, "it is parked now: " + parkedBecause(dir)
+	}
+	recorded, err := recordedDomains()
+	if err != nil {
+		return false, err.Error()
+	}
+	if never, err := neverHadVM(recorded, name, dir); err != nil {
+		return false, err.Error()
+	} else if never {
+		return false, ""
+	}
+	p := probeDomain(os.Stderr, name)
+	switch {
+	case p.err != nil:
+		return false, fmt.Sprintf("could not ask libvirt about its VM (%v)", p.err)
+	case p.foreign():
+		return false, fmt.Sprintf("the libvirt domain %s was not created by rooket", vm.DomainName(name))
+	}
+	if why := vmLiveForPrune(name, p.state); why != "" {
+		return false, why
+	}
+	return true, ""
 }
 
 // pruneRecheck asks again, of each cluster prune is about to touch, what the
 // scan asked to choose it, with the scan's own probes, and returns why each
 // that no longer passes must be left alone. An orphan must still have no live
-// kind cluster and, unless parked clusters are in scope, no owner; a stranded
-// cluster must still have no live kind cluster and no state dir. Like the
-// scan, it will not answer without every installed engine.
+// kind cluster, still be a kind cluster, and, unless parked clusters are in
+// scope, have no owner; a stranded cluster must still have no live kind
+// cluster and no state dir. Like the scan, it will not answer without every
+// installed engine.
 func pruneRecheck(root string, orphans map[string]bool, includeParked bool, planned []string) (map[string]string, error) {
 	live, consulted, failed := liveClusters()
 	if len(consulted) == 0 || len(failed) > 0 {
@@ -197,6 +488,10 @@ func pruneRecheck(root string, orphans map[string]bool, includeParked bool, plan
 			continue
 		}
 		if orphans[n] {
+			if isVM(n) {
+				changed[n] = "it was brought up in a VM after prune looked"
+				continue
+			}
 			if !includeParked && !ownerGone(dir) {
 				changed[n] = "it is parked now: " + parkedBecause(dir)
 			}

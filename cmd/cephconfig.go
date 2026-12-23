@@ -60,6 +60,9 @@ ceph.conf records whether the admin key is AES, and ceph-config warns when it
 is not: an AES256KRB5 key, for one, cannot be parsed by librados older than
 19.2.6 / 20.2.4.
 
+A cluster that runs in a VM (see 'rooket up --help') is refused: the host
+reaches it only through the ports its VM forwards, never its nodes.
+
   rooket ceph-config --out ./ceph
   rooket ceph-config --name mycluster --out /tmp/ceph
 `,
@@ -71,6 +74,9 @@ is not: an AES256KRB5 key, for one, cannot be parsed by librados older than
 		name, err := useCluster(cephConfigName)
 		if err != nil {
 			return err
+		}
+		if isVM(name) {
+			return fmt.Errorf("cluster %q runs in a VM, where the host cannot reach the cluster's nodes", name)
 		}
 		if _, err := requireKubeconfig(name); err != nil {
 			return err
@@ -168,9 +174,8 @@ func cephConfigQuery(args ...string) (string, error) {
 // requireHostNetwork refuses a cluster whose mons listen on pod IPs: the host
 // cannot reach them, so a conf naming them could never connect. It takes
 // `kubectl get cephcluster -o json` and decides on the first CephCluster, the
-// one rooket deploys, as Rook's NetworkSpec.IsHost reads a spec: provider
-// "host", or the legacy hostNetwork with no provider. The refusal names the
-// cluster in its advice, because a bare `rooket down` could select another.
+// one rooket deploys. The refusal names the cluster in its advice, because a
+// bare `rooket down` could select another.
 func requireHostNetwork(name, list string) error {
 	var l cephClusterList
 	if err := json.Unmarshal([]byte(list), &l); err != nil {
@@ -180,7 +185,7 @@ func requireHostNetwork(name, list string) error {
 		return errors.New("there is no CephCluster in rook-ceph (is the cluster deployed?)")
 	}
 	n := l.Items[0].Spec.Network
-	if n.Provider == "host" || (n.HostNetwork && n.Provider == "") {
+	if isHostNetwork(n.Provider, n.HostNetwork) {
 		return nil
 	}
 	got := "unset"
@@ -192,6 +197,12 @@ func requireHostNetwork(name, list string) error {
 		"network, so recreate it with the host-network profile: rooket down --name %[2]s, then "+
 		"rooket up --name %[2]s --with host-network, and add host-network to the profiles list in the "+
 		"configuration home's config.yaml (a clone's .rooket, or --config-dir) so later ups keep it", got, name)
+}
+
+// isHostNetwork reports whether a CephCluster's network of this provider and
+// legacy hostNetwork field is the host's, as Rook's NetworkSpec.IsHost decides.
+func isHostNetwork(provider string, hostNetwork bool) bool {
+	return provider == "host" || (hostNetwork && provider == "")
 }
 
 // monDump is the part of `ceph mon dump -f json` ceph-config reads.

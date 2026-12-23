@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -103,7 +105,7 @@ Example:
   rooket deploy operator --dir ~/github/rook
 `,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		src, active, release, err := deploySetup(cmd)
+		src, active, release, err := deploySetupCharts(cmd, false)
 		if err != nil {
 			return err
 		}
@@ -188,7 +190,18 @@ type rookSource struct {
 // installer, so every chart in this deploy and the profiles release itself
 // see the same selection even if the configuration home's config.yaml
 // changes mid-deploy.
+//
+// deploySetup is for a deploy that installs the cluster chart; see
+// deploySetupCharts for one that does not.
 func deploySetup(cmd *cobra.Command) (rookSource, []profiles.Profile, func(), error) {
+	return deploySetupCharts(cmd, true)
+}
+
+// deploySetupCharts is deploySetup for a deploy that installs the cluster
+// chart when clusterChart, and only the operator's otherwise. A deploy is
+// refused here, before any chart is installed or the source recorded, when
+// the charts it installs would give a VM cluster host networking.
+func deploySetupCharts(cmd *cobra.Command, clusterChart bool) (rookSource, []profiles.Profile, func(), error) {
 	if err := checkShapeFlags(cmd, 1); err != nil {
 		return rookSource{}, nil, nil, err
 	}
@@ -209,6 +222,19 @@ func deploySetup(cmd *cobra.Command) (rookSource, []profiles.Profile, func(), er
 			release()
 		}
 	}()
+
+	// A name that has no cluster must not get a state directory here, which
+	// would make it a kind cluster's.
+	dir, err := stateDirPath(name)
+	if err != nil {
+		return rookSource{}, nil, nil, err
+	}
+	if missing, err := isMissing(dir); err != nil {
+		return rookSource{}, nil, nil, err
+	} else if missing {
+		removeClusterLockOnRelease(name)
+		return rookSource{}, nil, nil, fmt.Errorf("there is no cluster %q (run 'rooket up')", name)
+	}
 
 	// 'rooket up' calls in with these flags unset, so they take the record its
 	// create step just wrote from the same values it forwarded.
@@ -272,6 +298,17 @@ func deploySetup(cmd *cobra.Command) (rookSource, []profiles.Profile, func(), er
 	if err != nil {
 		return rookSource{}, nil, nil, err
 	}
+	if isVM(name) {
+		if err := vmHostNetworkRefusal(name, src, active, deployWorkers, clusterChart); err != nil {
+			return rookSource{}, nil, nil, err
+		}
+		if err := vmNotServing(name); err != nil {
+			return rookSource{}, nil, nil, err
+		}
+		if _, err := requireKubeconfig(name); err != nil {
+			return rookSource{}, nil, nil, err
+		}
+	}
 	// Recorded last, once the charts are in hand and the profiles load — a
 	// record naming a version that was never published, or one a refused
 	// deploy never used, would steer every later command — and only while
@@ -285,6 +322,54 @@ func deploySetup(cmd *cobra.Command) (rookSource, []profiles.Profile, func(), er
 
 	ok = true
 	return src, active, release, nil
+}
+
+// vmHostNetworkRefusal refuses host networking for cluster name, which runs,
+// or is to run, in a VM, whose nodes the host reaches only through the ports
+// the VM forwards. It decides on the values a deploy from src with the
+// profiles active composes, every layer and profile included: the operator
+// chart's enforceHostNetwork, which puts every Ceph pod on its node's network,
+// and, when clusterChart, the cluster chart's network, sized to workers. The
+// cluster chart's storage nodes are left out: they say nothing of the network,
+// and are found only by asking the VM.
+func vmHostNetworkRefusal(name string, src rookSource, active []profiles.Profile, workers int, clusterChart bool) error {
+	op, err := composeChart(chartOperator, values.OperatorBase(values.OperatorInput{}), src.config, active)
+	if err != nil {
+		return err
+	}
+	host := enforcesHostNetwork(op.Merged["enforceHostNetwork"])
+	if !host && clusterChart {
+		shape, _ := readShape(name)
+		base, err := clusterBase(src.charts, workers, shape.IPFamily.IPv6Primary(), nil)
+		if err != nil {
+			return err
+		}
+		c, err := composeChart(chartCluster, base, src.config, active)
+		if err != nil {
+			return err
+		}
+		spec, _ := c.Merged["cephClusterSpec"].(map[string]any)
+		network, _ := spec["network"].(map[string]any)
+		provider, _ := network["provider"].(string)
+		hostNetwork, _ := network["hostNetwork"].(bool)
+		host = isHostNetwork(provider, hostNetwork)
+	}
+	if !host {
+		return nil
+	}
+	return fmt.Errorf("cluster %q runs in a VM, where the host cannot reach the cluster's nodes, so host networking is not supported", name)
+}
+
+// enforcesHostNetwork reports whether the operator chart's enforceHostNetwork
+// value v puts every Ceph pod on its node's network. The chart hands a value
+// it takes for true to the operator as ROOK_ENFORCE_HOST_NETWORK, which Rook
+// reads with strconv.ParseBool.
+func enforcesHostNetwork(v any) bool {
+	if v == nil {
+		return false
+	}
+	on, err := strconv.ParseBool(fmt.Sprint(v))
+	return err == nil && on
 }
 
 // applyWithOnlyGuard sets deployWithOnlySet when deployCmd's own --with-only
@@ -488,8 +573,12 @@ func installRookCephCluster(src rookSource, active []profiles.Profile) error {
 	var nodes []values.StorageNode
 	if deployWorkers > 0 && deployDiskCount > 0 {
 		run.Printf("    storage:    %d node-device OSD(s) (one per worker)\n", deployWorkers*deployDiskCount)
-		var err error
-		nodes, err = clusterStorageNodes(deployName, deployWorkers, deployDiskCount, waitForISCSIDevice)
+		resolve, done, err := clusterDeviceResolver(context.Background(), deployName)
+		if err != nil {
+			return err
+		}
+		nodes, err = clusterStorageNodes(deployName, deployWorkers, deployDiskCount, resolve)
+		done()
 		if err != nil {
 			return err
 		}
@@ -556,6 +645,28 @@ func clusterStorageNodes(cluster string, workers, disks int,
 		out = append(out, node)
 	}
 	return out, nil
+}
+
+// clusterDeviceResolver returns how deploy finds the device of one of the
+// cluster's iSCSI targets, and what to call once it has found them all. A kind
+// cluster's devices are the host's; a VM cluster's are its guest's, asked of
+// its VM, which must be running, and is watched until done (see watchVM). A
+// guest's answer is never kept: its iSCSI sessions log in again every time
+// the VM starts, and can be numbered differently each time.
+func clusterDeviceResolver(ctx context.Context, name string) (resolve func(iqn string) (string, error), done func(), err error) {
+	if !isVM(name) {
+		return waitForISCSIDevice, func() {}, nil
+	}
+	g, err := dialRunningVM(ctx, os.Stdout, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	w := watchVM(ctx, name)
+	resolve = func(iqn string) (string, error) {
+		dev, err := guestDevice(w.ctx, g, iqn)
+		return dev, w.named(err)
+	}
+	return resolve, func() { _ = w.stop(nil); g.Close() }, nil
 }
 
 // workerNodeName returns the kind/k8s node name for worker index i. kind names

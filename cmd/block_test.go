@@ -216,6 +216,14 @@ func TestBuildISCSIScriptInitiatorWriteGatesRestart(t *testing.T) {
 		t.Error("writeInitiator=true omitted the iscsid restart")
 	}
 
+	// A run cut off between the two leaves iscsid with the old name, and no
+	// later run restarts it: nothing may come between them, nor start iscsid
+	// with the old name first.
+	if !slices.Equal(with[0].argv, []string{"tee", "/etc/iscsi/initiatorname.iscsi"}) ||
+		!slices.Equal(with[1].argv, []string{"systemctl", "restart", "iscsid"}) {
+		t.Errorf("the steps begin with %q and %q, want the write and then the restart", with[0].argv, with[1].argv)
+	}
+
 	without := buildISCSISteps(initIQN, disks, 10, false)
 	if has(without, "tee", "/etc/iscsi/initiatorname.iscsi") {
 		t.Error("writeInitiator=false emitted the tee step")
@@ -243,15 +251,22 @@ func TestBuildISCSIStepsRescansAfterLogin(t *testing.T) {
 	for _, write := range []bool{true, false} {
 		steps := buildISCSISteps(initIQN, disks, 10, write)
 
+		// One login each, in the order of disks, which is the order the
+		// kernel names them in.
 		loginIdx := -1
+		var logins []string
 		for i, s := range steps {
-			if slices.Equal(s.argv, []string{"iscsiadm", "-m", "node", "--login"}) {
+			if slices.Contains(s.argv, "--login") {
 				loginIdx = i
-				break
+				logins = append(logins, strings.Join(s.argv, " "))
 			}
 		}
-		if loginIdx == -1 {
-			t.Fatalf("writeInitiator=%v: no --login step found", write)
+		wantLogins := []string{
+			"iscsiadm -m node -T " + disks[0].targetIQN + " --login",
+			"iscsiadm -m node -T " + disks[1].targetIQN + " --login",
+		}
+		if !slices.Equal(logins, wantLogins) {
+			t.Fatalf("writeInitiator=%v: logins = %q, want %q", write, logins, wantLogins)
 		}
 
 		for _, d := range disks {

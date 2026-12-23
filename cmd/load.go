@@ -57,24 +57,28 @@ After loading, reference the image in your Rook manifests as:
 		// the registry behind it: a plain 'rooket down' removes the container
 		// and keeps the record, and a reboot leaves the container stopped.
 		if !cmd.Flags().Changed("registry-port") {
-			if readRegistryPort(name) == 0 {
+			recorded := readRegistryPort(name)
+			if recorded == 0 {
 				return fmt.Errorf("no registry for cluster %q (is it up?)", name)
 			}
-			up, answered, err := registryRunning(name)
-			switch {
-			case up:
-			case len(answered) == 0:
-				return fmt.Errorf("could not ask %w whether the registry of cluster %q is running", err, name)
-			default:
-				names := make([]string, len(answered))
-				for i, eng := range answered {
-					names[i] = eng.String()
-				}
-				notRunning := fmt.Errorf("no running registry for cluster %q under %s (is it up?)", name, strings.Join(names, " or "))
+			if isVM(name) {
+				// registryUp's question, asked in its two steps so that a
+				// hypervisor that cannot answer is not taken for a registry
+				// that is down.
+				running, err := vmRunning(os.Stdout, name)
 				if err != nil {
-					return fmt.Errorf("%w; could not ask %w", notRunning, err)
+					return fmt.Errorf("could not ask libvirt (%w) whether the VM of cluster %q is running", err, name)
 				}
-				return notRunning
+				if !running {
+					if err := vmOff(name); err != nil {
+						return err
+					}
+				}
+				if !running || !registryAnswers(recorded) {
+					return fmt.Errorf("no registry answers for cluster %q on port %d (is it up?)", name, recorded)
+				}
+			} else if err := requireRegistryRunning(name); err != nil {
+				return err
 			}
 		}
 		port, err := resolveRegistryPort(name, loadRegistryPort, cmd.Flags().Changed("registry-port"))
@@ -102,6 +106,28 @@ After loading, reference the image in your Rook manifests as:
 		run.Printf("\nImage available inside the cluster as:\n  %s\n", dest)
 		return nil
 	},
+}
+
+// requireRegistryRunning refuses kind cluster name when no container engine
+// runs its registry.
+func requireRegistryRunning(name string) error {
+	up, answered, err := registryRunning(name)
+	switch {
+	case up:
+		return nil
+	case len(answered) == 0:
+		return fmt.Errorf("could not ask %w whether the registry of cluster %q is running", err, name)
+	default:
+		names := make([]string, len(answered))
+		for i, eng := range answered {
+			names[i] = eng.String()
+		}
+		notRunning := fmt.Errorf("no running registry for cluster %q under %s (is it up?)", name, strings.Join(names, " or "))
+		if err != nil {
+			return fmt.Errorf("%w; could not ask %w", notRunning, err)
+		}
+		return notRunning
+	}
 }
 
 // registryRunning reports whether a container engine runs the registry of
