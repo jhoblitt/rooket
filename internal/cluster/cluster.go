@@ -926,9 +926,8 @@ func InstallPrometheusOperatorCRDs(w io.Writer, clusterName, releaseName, versio
 	// Pin the release namespace: rooket later switches the kube-context's default
 	// namespace to rook-ceph, so an unpinned install lands in a different namespace
 	// on re-run and collides with the CRDs' helm ownership annotations.
-	return run.CmdWithEnvTo(w, extraEnv,
-		"helm",
-		"--kube-context", "kind-"+clusterName,
+	args := []string{
+		"--kube-context", "kind-" + clusterName,
 		"-n", "rook-ceph",
 		"upgrade", "--install",
 		releaseName,
@@ -936,8 +935,23 @@ func InstallPrometheusOperatorCRDs(w io.Writer, clusterName, releaseName, versio
 		"--repo", "https://prometheus-community.github.io/helm-charts",
 		"--version", version,
 		"--create-namespace",
-	)
+	}
+	// helm downloads the chart each time and does not retry: one lost
+	// connection would fail the creation of the whole cluster.
+	const attempts = 3
+	for attempt := 1; ; attempt++ {
+		err := run.CmdWithEnvTo(w, extraEnv, "helm", args...)
+		if err == nil || attempt == attempts {
+			return err
+		}
+		run.Fprintf(w, "installing %s failed (attempt %d/%d): %v; retrying\n", promCRDsChart, attempt, attempts, err)
+		time.Sleep(chartRetryPause)
+	}
 }
+
+// chartRetryPause is how long InstallPrometheusOperatorCRDs waits before it
+// tries again. A var so tests need not wait.
+var chartRetryPause = 5 * time.Second
 
 // promCRDsCurrent reports whether the prometheus-operator-crds release is
 // already deployed at the requested chart version AND every CRD in its
