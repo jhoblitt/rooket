@@ -5,6 +5,10 @@
 # sshd waits for it, so the host cannot run rooket before it is there. If the
 # data disk is missing or does not mount, this fails and sshd starts anyway;
 # the host checks the mount before it runs anything in the guest.
+#
+# It also has podman test the data disk's filesystem again. podman keeps the
+# answer on that disk, and one it gave on a full disk, where the test fails, is
+# wrong: the nodes' files then read as zeros even once there is room.
 [Unit]
 Description=rooket's state directory on the data disk
 RequiresMountsFor=/var/lib/containers
@@ -13,6 +17,7 @@ Before=sshd.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=-/usr/bin/rm -f /var/lib/containers/storage/overlay/.has-mount-program
 ExecStart=/usr/bin/mkdir -p /var/lib/containers/rooket-state
 
 [Install]

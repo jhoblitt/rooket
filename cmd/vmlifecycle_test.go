@@ -1595,6 +1595,60 @@ func TestVMGuestHalfRefusesANewShapeOfARunningCluster(t *testing.T) {
 	}
 }
 
+// What a full disk breaks blames the cluster, and advises deleting it.
+func TestVMGuestHalfNamesAFullDataDisk(t *testing.T) {
+	for _, tt := range []struct {
+		name, free string
+		fails      bool
+		says       bool
+		reserves   bool
+	}{
+		{"full", "  12\n", false, true, false},
+		{"full, and create fails", "  12\n", true, true, false},
+		{"room left", "40960\n", true, false, true},
+		{"a little room left", "4096\n", true, false, false},
+		{"no answer", "", true, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			useFakeHypervisor(t, newFakeHypervisor())
+			if err := writeMode("c1", modeVM); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeVMRecord("c1", recordedVM); err != nil {
+				t.Fatal(err)
+			}
+			g := halfGuest(func(cmd string) (fakeGuestReply, bool) {
+				switch {
+				case strings.HasPrefix(cmd, "df "):
+					return fakeGuestReply{stdout: tt.free}, true
+				case tt.fails && isGuestRooket(cmd, "cluster", "create"):
+					return fakeGuestReply{stderr: guestFailed + "discard it\n", err: &vm.ExitError{Code: 1}}, true
+				}
+				return fakeGuestReply{}, false
+			})
+			var out bytes.Buffer
+			err := upHalfC1().run(t.Context(), g, &out)
+			if (err != nil) != tt.fails {
+				t.Fatalf("guest half = %v, want failure: %v", err, tt.fails)
+			}
+			if reserved := slices.Contains(g.commands(), guestReserve); reserved != tt.reserves {
+				t.Errorf("set room aside = %v, want %v", reserved, tt.reserves)
+			}
+			const full = `the data disk of the VM of cluster "c1" is full, with `
+			if tt.says && !strings.Contains(out.String(), full+"12 MiB left; do not delete the cluster") {
+				t.Errorf("the warning lacks the room left or what not to do\n%s", out.String())
+			}
+			if got := strings.Contains(out.String(), "warning: "+full); got != tt.says {
+				t.Errorf("warned = %v, want %v\n%s", got, tt.says, out.String())
+			}
+			if tt.fails && strings.Contains(err.Error(), full) != tt.says {
+				t.Errorf("guest half = %v, want the full disk named: %v", err, tt.says)
+			}
+		})
+	}
+}
+
 // upHalfC1 is up's guest half for cluster c1 as these tests run it: three
 // workers of one 10 GiB disk each, and registry port 5007.
 func upHalfC1() guestHalf {

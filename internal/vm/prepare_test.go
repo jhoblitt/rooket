@@ -351,6 +351,7 @@ func TestUnitsRunAtBoot(t *testing.T) {
 			"RemainAfterExit":   "yes",
 			"RequiresMountsFor": "/var/lib/containers",
 			"Before":            "sshd.service",
+			"ExecStartPre":      "-/usr/bin/rm -f /var/lib/containers/storage/overlay/.has-mount-program",
 			"ExecStart":         "/usr/bin/mkdir -p " + recipeSymlinkTarget(t),
 			"WantedBy":          "multi-user.target",
 		}},

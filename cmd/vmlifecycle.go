@@ -969,6 +969,21 @@ func (h guestHalf) run(ctx context.Context, g guestConn, out io.Writer) (err err
 			return err
 		}
 	}
+	if free, full := guestDiskFull(ctx, g); full {
+		run.Fprintf(out, "warning: %s\n", vmDiskFull(name, free))
+	} else if free < guestRoomyMiB {
+		// Room just given up is the cluster's to resume in, not to take back.
+	} else if _, err := g.Output(ctx, guestReserve); err != nil {
+		run.Fprintf(out, "warning: could not set room aside on the data disk of the VM of cluster %q: %v\n", name, err)
+	}
+	defer func() {
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		if free, full := guestDiskFull(ctx, g); full {
+			err = fmt.Errorf("%s: %w", vmDiskFull(name, free), err)
+		}
+	}()
 	if whole && h.block && h.diskCount > 0 {
 		if err := h.refuseNewShapeOfRunning(ctx, g); err != nil {
 			return err
@@ -1056,6 +1071,41 @@ func guestCluster(ctx context.Context, g guestConn, name string) (whole, cutShor
 		return false, false, fmt.Errorf("asking the VM whether it holds kind nodes of cluster %q: %w", name, err)
 	}
 	return false, nodes != "", nil
+}
+
+const (
+	// guestFullMiB is how little room on the guest's data disk is called none.
+	// It is more than guestReserve gives up, so that a disk whose room was is
+	// still said to be full.
+	guestFullMiB = 2048
+	// guestRoomyMiB is how much room there must be for guestReserve to take
+	// its own.
+	guestRoomyMiB = 8192
+)
+
+// guestReserve is the guest command that sets room aside on the data disk.
+// A cluster does not resume on a full one, so nothing could be removed by its
+// means; deleting this file first lets it.
+const guestReserve = "[ -e /var/lib/containers/rooket-reserve ] || fallocate -l 1G /var/lib/containers/rooket-reserve"
+
+// guestDiskFull returns the room left on the guest's data disk, in MiB, and
+// whether that is next to none. A guest that does not say is not full.
+func guestDiskFull(ctx context.Context, g guestConn) (free int, full bool) {
+	out, err := g.Output(ctx, "df -m --output=avail /var/lib/containers | tail -n 1")
+	if err != nil {
+		return 0, false
+	}
+	free, err = strconv.Atoi(strings.TrimSpace(out))
+	return free, err == nil && free < guestFullMiB
+}
+
+// vmDiskFull says that the data disk of cluster name's VM has free MiB left,
+// and what to do about it. Nothing in the cluster says so itself, and what
+// fails for it advises deleting the cluster.
+func vmDiskFull(name string, free int) string {
+	return fmt.Sprintf("the data disk of the VM of cluster %q is full, with %d MiB left; "+
+		"do not delete the cluster for what fails: free room as the README's \"A full data disk\" says, "+
+		"which keeps the cluster", name, free)
 }
 
 // refuseNewShapeOfRunning refuses a shape other than the one the guest's

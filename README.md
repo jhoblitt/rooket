@@ -346,6 +346,28 @@ a public address. A rooket from before VM mode does not know a VM
 cluster's record and would take its name for a kind cluster's: do not run one
 against a VM cluster.
 
+### A full data disk
+
+`up` and `cluster create` say when the VM's data disk is full, which stops a
+cluster from working or from resuming. The cluster is not lost. rooket sets
+1 GiB aside on the disk to give up then. Delete it, with the `sshPort` that
+`~/.local/share/rooket/<name>/vm.json` holds, restart the VM, and the cluster
+resumes. `sync` matters: what is deleted just before a VM is forced off can
+come back.
+
+```sh
+ssh -i ~/.local/share/rooket/<name>/vm/id_ed25519 -p <sshPort> root@127.0.0.1 \
+  'rm -f /var/lib/containers/rooket-reserve; sync'
+virsh -c qemu:///session destroy rooket-<name>
+rooket up
+```
+
+Then free more: delete what fills the volumes with `rooket k`, or, logged in to
+the VM as above, remove the images no pod uses with
+`podman exec <name>-worker crictl rmi --prune`, on each node. An `up` that
+finds room again sets the 1 GiB aside anew. The disk keeps its size for as long
+as the cluster has it; `--vm-disk` sets that of a new one.
+
 ### Trying VM mode
 
 This walkthrough tests VM mode by hand, on a workstation that may have other
